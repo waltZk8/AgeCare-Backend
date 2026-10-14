@@ -39,6 +39,7 @@ class Settings(BaseSettings):
 
     ai_enabled: bool = False
     ai_model: str = ""
+    ai_timeout_seconds: int = Field(default=60, ge=10, le=120)
     nvidia_api_key: str = ""
 
     # --- CORS (web app / web admin futuras) ---
