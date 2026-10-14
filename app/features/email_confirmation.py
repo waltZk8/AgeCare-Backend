@@ -20,6 +20,21 @@ from app.models.circle import EmailConfirmation
 router = APIRouter(prefix="/auth", tags=["email"])
 logger = logging.getLogger("agecare.email")
 
+def log_email_configuration(settings, source="request") -> list[str]:
+    """Registrar solo los nombres ausentes, nunca valores, claves o direcciones."""
+    checks = {
+        "EMAIL_ENABLED": bool(settings.email_enabled),
+        "BREVO_API_KEY": bool(settings.brevo_api_key.get_secret_value().strip()),
+        "EMAIL_FROM": bool(settings.email_from),
+        "APP_PUBLIC_URL": str(settings.app_public_url).startswith("https://"),
+    }
+    missing = [name for name, ready in checks.items() if not ready]
+    if missing:
+        logger.warning("confirmation_email_not_configured source=%s missing=%s", source, ",".join(missing))
+    else:
+        logger.info("confirmation_email_configuration_ready source=%s", source)
+    return missing
+
 def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -51,7 +66,7 @@ async def issue_confirmation(db: AsyncSession, user: User) -> str:
     settings = get_settings()
     if getattr(user, "email_verified", False):
         return "verified"
-    if not settings.email_enabled or not settings.brevo_api_key.get_secret_value() or not settings.email_from or not str(settings.app_public_url).startswith("https://"):
+    if log_email_configuration(settings):
         return "not_configured"
     now = datetime.now(timezone.utc)
     # Serializar reenvíos por cuenta y limitar también por usuario, no solo IP.

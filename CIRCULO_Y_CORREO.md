@@ -47,3 +47,11 @@ La prueba de navegador local utiliza esta API y una base efímera reales, con en
 Los límites por IP siguen en memoria por proceso. No hay cola durable de correo ni monitor de rebotes; ante fallo se usa reenvío explícito. Tokens de sesión sin revocación/rotación persistente, recuperación de contraseña, textos legales y validación profesional siguen pendientes. Las invitaciones requieren compartir el código con el destinatario; este incremento envía solo la confirmación de registro/reenvío. Usar información ficticia durante la revisión.
 
 Fuentes: https://render.com/docs/free ; https://developers.brevo.com/reference/send-transac-email ; https://help.brevo.com/hc/en-us/articles/208589409-About-Brevo-s-pricing-plans
+
+## Diagnóstico de configuración en Render
+
+El servidor registra al arrancar `confirmation_email_configuration_ready source=startup` si tiene la configuración mínima, o `confirmation_email_not_configured source=startup missing=...` con los nombres ausentes. El mismo diagnóstico se repite al solicitar un correo pendiente (`source=request`). No registra claves, direcciones, enlaces ni valores de las variables. Una clave formada solo por espacios se considera ausente.
+
+Después de desplegar, buscar `confirmation_email_` en los logs de Render. Si aparece `missing=EMAIL_ENABLED`, comprobar el valor `true` en el servicio desplegado; `missing=BREVO_API_KEY` o `missing=EMAIL_FROM` identifica el campo vacío en ese proceso. Si aparece `configuration_ready`, la siguiente etapa es revisar si el proveedor acepta el envío (`confirmation_delivery_rejected status=...` o `confirmation_delivery_transport_error`). El estado `ready` de esta configuración no demuestra entrega en la bandeja del destinatario. La respuesta pública de la API sigue siendo `not_configured` sin detalles internos.
+
+Pruebas de este ajuste: 42/42 Python aprobadas, incluyendo lectura de los nombres de variables usados en Render, diagnóstico individual sin exposición de valores y ausencia de escritura/envío cuando falta configuración. No se consultaron variables privadas de Render ni se envió correo real desde las pruebas.
