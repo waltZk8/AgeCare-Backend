@@ -79,3 +79,16 @@ async def health_root() -> dict:
 @app.get(f"{settings.api_v1_prefix}/health", tags=["health"], summary="Healthcheck de la API v1")
 async def health_v1() -> dict:
     return _health_payload()
+
+
+@app.get('/ready',tags=['health'])
+async def readiness():
+    from sqlalchemy import text
+    from app.core.database import AsyncSessionLocal
+    from fastapi.responses import JSONResponse
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(text('SELECT 1'))
+        return {'status':'ready'}
+    except Exception:
+        return JSONResponse(status_code=503,content={'status':'database_unavailable'})

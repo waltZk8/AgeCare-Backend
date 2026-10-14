@@ -9,6 +9,7 @@ la Guía de Instalación y Despliegue.
 """
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,26 +20,29 @@ class Settings(BaseSettings):
     app_name: str = "AgeCare API"
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"  # development | staging | production
-    debug: bool = True
+    debug: bool = False
 
     # --- Base de datos ---
     # Formato async de SQLAlchemy: postgresql+asyncpg://user:pass@host:port/db
-    database_url: str = "postgresql+asyncpg://agecare:agecare@localhost:5432/agecare"
+    database_url: str
+    database_ssl: bool = True
     db_echo: bool = False  # True para loguear cada SQL emitido (debug local)
 
     # --- Seguridad / JWT ---
     # HS256 para el MVP (ver sección 2.2 de la Especificación de Endpoints).
     # En producción este secreto DEBE venir de Azure Key Vault, nunca de un
-    # valor por defecto en el código. Se usa un placeholder de 40+ caracteres
-    # a propósito: HS256 recomienda una clave de al menos 32 bytes (RFC 7518
-    # 3.2); un secreto corto genera un InsecureKeyLengthWarning de PyJWT.
-    jwt_secret: str = "CHANGE_ME_IN_PRODUCTION_use_a_random_64_char_secret_value"
+    # valor por defecto en el código. Es obligatorio configurarlo en el servidor.
+    jwt_secret: str = Field(min_length=32)
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 30
 
+    ai_enabled: bool = False
+    ai_model: str = ""
+    nvidia_api_key: str = ""
+
     # --- CORS (web app / web admin futuras) ---
-    cors_origins: list[str] = ["*"]  # ajustar en producción a dominios reales
+    cors_origins: list[str] = ["https://localhost"]  # ajustar en producción a dominios reales
 
 
 @lru_cache

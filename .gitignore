@@ -1,5 +1,7 @@
 # Entorno y secretos
 .env
+.env.*
+!.env.example
 .venv/
 venv/
 
@@ -18,3 +20,4 @@ __pycache__/
 
 # Logs locales
 *.log
+migracion-offline.sql

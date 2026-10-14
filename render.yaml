@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: agecare-api-desarrollo
+    runtime: python
+    region: ohio
+    plan: free
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m alembic upgrade head && python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /ready
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENVIRONMENT
+        value: development
+      - key: DEBUG
+        value: "false"
+      - key: CORS_ORIGINS
+        value: '["https://agecarevercelmvp.vercel.app","https://localhost"]'
+      - key: AI_ENABLED
+        value: "false"
