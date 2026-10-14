@@ -16,10 +16,12 @@ from app.api.router import api_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.middleware import RequestIDMiddleware
+from app.features.email_confirmation import log_email_configuration
 
 logging.basicConfig(level=logging.INFO)
 
 settings = get_settings()
+log_email_configuration(settings, source="startup")
 
 app = FastAPI(
     title=settings.app_name,
