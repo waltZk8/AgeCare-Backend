@@ -18,6 +18,11 @@ from app.models.enums import RoleType
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+@router.get("/options")
+async def registration_options():
+    """Contrato público para evitar registrar perfiles contra una API anterior."""
+    return {"profiles":[role.value for role in RoleType],"invitation_required":["caregiver","doctor","elder"]}
+
 
 @router.post(
     "/login",

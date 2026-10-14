@@ -28,6 +28,10 @@ class ConnectedTests(unittest.TestCase):
     def test_private_account_requires_token(self):
         self.assertEqual(self.client.get('/api/v1/users/me').status_code,401)
         self.assertEqual(self.client.get('/api/v1/patients').status_code,401)
+    def test_public_registration_options_list_profiles_without_secrets(self):
+        response=self.client.get('/api/v1/auth/options');self.assertEqual(response.status_code,200)
+        self.assertEqual(set(response.json()),{'profiles','invitation_required'})
+        self.assertEqual(set(response.json()['profiles']),{'family','caregiver','doctor','elder'})
     def test_account_does_not_return_password_or_tokens(self):
         self.authorize();data=self.client.get('/api/v1/users/me').json()
         self.assertEqual(set(data),{'user_id','full_name','email','profile_role','email_verified'})
