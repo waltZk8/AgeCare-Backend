@@ -16,5 +16,6 @@ sprints) debe agregar aquí su import.
 from app.models.patient import Patient  # noqa: F401
 from app.models.patient_member import PatientMember  # noqa: F401
 from app.models.user import User  # noqa: F401
+from app.models.circle import CircleInvitation, CircleMessage, EmailConfirmation  # noqa: F401
 
 __all__ = ["User", "Patient", "PatientMember"]

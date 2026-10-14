@@ -75,6 +75,7 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> tuple[User, 
     user = User(
         full_name=data.full_name,
         email=data.email,
+        profile_role=data.profile_role,
         password_hash=hash_password(data.password),
         phone=data.phone,
         locale=data.locale,

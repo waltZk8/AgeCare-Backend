@@ -9,7 +9,7 @@ la Guía de Instalación y Despliegue.
 """
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr, EmailStr, HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,6 +41,18 @@ class Settings(BaseSettings):
     ai_model: str = ""
     ai_timeout_seconds: int = Field(default=60, ge=10, le=120)
     nvidia_api_key: str = ""
+    # Render Free bloquea los puertos SMTP habituales; correo vía HTTPS.
+    email_enabled: bool = False
+    brevo_api_key: SecretStr = SecretStr("")
+    email_from: EmailStr | None = None
+    app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"
+
+    @field_validator("app_public_url")
+    @classmethod
+    def public_origin_only(cls, value):
+        if value.scheme != "https" or value.username or value.password or value.query or value.fragment or value.path not in (None,"/"):
+            raise ValueError("APP_PUBLIC_URL debe ser un origen HTTPS sin ruta ni credenciales")
+        return value
 
     # --- CORS (web app / web admin futuras) ---
     cors_origins: list[str] = ["https://localhost"]  # ajustar en producción a dominios reales

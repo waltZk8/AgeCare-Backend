@@ -10,12 +10,13 @@ Especificación de Endpoints Backend v1.
 """
 import uuid
 
-from sqlalchemy import String
+from sqlalchemy import String, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.mixins import TimestampMixin
+from app.models.enums import RoleType
 
 
 class User(TimestampMixin, Base):
@@ -31,6 +32,8 @@ class User(TimestampMixin, Base):
     )
 
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    profile_role: Mapped[RoleType] = mapped_column(Enum(RoleType, name="role_type", values_callable=lambda enum: [role.value for role in enum]), nullable=False, default=RoleType.FAMILY, server_default="family")
+    email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
     # Correo único: es el identificador de acceso (login). El índice único
     # también actúa como constraint de integridad a nivel de base de datos,

@@ -18,6 +18,7 @@ class RegisterRequest(BaseModel):
 
     full_name: str = Field(min_length=2, max_length=120)
     email: EmailStr
+    profile_role: RoleType = RoleType.FAMILY
     # La regla (mínimo 8, al menos una letra y un número) es la misma que ya
     # valida register_screen.dart en el cliente; se repite aquí porque el
     # backend NUNCA debe confiar en la validación del cliente.
@@ -62,6 +63,9 @@ class RegisterResponse(BaseModel):
     role: RoleType | None = None
     access_token: str
     refresh_token: str
+    profile_role: RoleType = RoleType.FAMILY
+    email_verified: bool = False
+    confirmation_status: str = "not_configured"
 
 
 class LoginRequest(BaseModel):
