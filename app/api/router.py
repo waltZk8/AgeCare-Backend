@@ -23,3 +23,7 @@ api_v1_router.include_router(account_router)
 
 from app.features.assistant_router import router as assistant_router
 api_v1_router.include_router(assistant_router)
+from app.features.circle_router import router as circle_router
+from app.features.email_confirmation import router as email_router
+api_v1_router.include_router(circle_router)
+api_v1_router.include_router(email_router)

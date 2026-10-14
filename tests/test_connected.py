@@ -18,7 +18,7 @@ class ConnectedTests(unittest.TestCase):
         _hits.clear()
         self.user=SimpleNamespace(id=uuid4(),full_name='Familia de prueba',email='familia@example.com')
         self.patient=SimpleNamespace(id=uuid4(),full_name='Paciente ficticio',birth_date=date(1948,1,1),conditions=['Condición de ejemplo'],notes='Nota ficticia')
-        self.db=SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[(self.patient,RoleType.FAMILY)])))
+        self.db=SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[(self.patient,RoleType.FAMILY,True)])))
         async def db():yield self.db
         app.dependency_overrides[get_db]=db
         self.client=TestClient(app)
@@ -30,7 +30,7 @@ class ConnectedTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/v1/patients').status_code,401)
     def test_account_does_not_return_password_or_tokens(self):
         self.authorize();data=self.client.get('/api/v1/users/me').json()
-        self.assertEqual(set(data),{'user_id','full_name','email'})
+        self.assertEqual(set(data),{'user_id','full_name','email','profile_role','email_verified'})
     def test_patient_list_uses_authenticated_membership_and_pagination(self):
         self.authorize();r=self.client.get('/api/v1/patients?page=2&page_size=10')
         self.assertEqual(r.status_code,200);self.assertEqual(r.json()['items'][0]['patient_id'],str(self.patient.id))

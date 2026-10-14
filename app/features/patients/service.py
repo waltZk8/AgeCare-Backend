@@ -25,6 +25,8 @@ async def create_patient(db: AsyncSession, data: PatientCreateRequest, owner: Us
     transacción: o se crean las dos, o no se crea ninguna. Un paciente sin
     ningún miembro sería un recurso huérfano e inaccesible para siempre.
     """
+    if getattr(owner, "profile_role", RoleType.FAMILY) != RoleType.FAMILY:
+        raise forbidden("Tu perfil se incorpora a un círculo mediante una invitación del familiar responsable.")
     patient = Patient(
         full_name=data.full_name,
         birth_date=data.birth_date,
