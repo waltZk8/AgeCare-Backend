@@ -45,6 +45,10 @@ Configurar NVIDIA_API_KEY y AI_MODEL solamente en Render. Copiar el identificado
 
 Endpoint: `POST /api/v1/patients/{patient_id}/assistant/messages`, autenticado. Contexto limitado a condiciones y notas del perfil: no incluye mediciones ni historia clínica completa. Las notas y la pregunta pueden contener información identificativa: usar solo datos ficticios en este piloto. sources describe el contexto enviado; no constituye citas verificadas de cada afirmación. El modelo no recibe herramientas para modificar datos.
 
+La espera total del proveedor es de 60 segundos por defecto, ajustable mediante AI_TIMEOUT_SECONDS (10–120). No hay reintentos automáticos. Una solicitud sin streaming puede tardar en entregar toda la respuesta: el cliente de la app deberá tener un plazo compatible y mostrar un estado de espera/cancelación.
+
+Errores diagnósticos: AI_TIMEOUT (plazo vencido), AI_AUTHENTICATION_FAILED (401/403 del proveedor: revisar clave y permisos), AI_QUOTA_OR_RATE_LIMIT (402/429: revisar acceso/cuota), AI_INVALID_REQUEST (400/404/422: revisar modelo/petición), AI_INVALID_RESPONSE (sin contenido final válido), AI_UNAVAILABLE (otros fallos). El servidor registra solo categorías y códigos HTTP; nunca cuerpos del proveedor, claves ni expedientes.
+
 Prueba auxiliar: `.venv/Scripts/python.exe scripts/probar_nvidia.py --model "identificador-exacto"`. Solicita la clave de forma oculta si no está en el entorno; no la guarda.
 
 ## Validación local de este incremento

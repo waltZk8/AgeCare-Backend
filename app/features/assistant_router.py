@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 from uuid import UUID
 import httpx
 from fastapi import APIRouter,Depends
@@ -13,6 +15,7 @@ from app.features.patients.service import get_patient_for_member
 from app.models.user import User
 
 router=APIRouter(tags=['assistant'])
+logger = logging.getLogger(__name__)
 class Question(BaseModel):
     text:str=Field(min_length=1,max_length=500)
 
@@ -21,19 +24,45 @@ SYSTEM='''Eres el asistente de organización de AgeCare. Responde en español, c
 async def generate_answer(context:dict,question:str)->str:
     settings=get_settings()
     # Host fijado: ningún cliente puede elegir un servidor al que reenviar la clave.
-    async with httpx.AsyncClient(timeout=35) as client:
-        try:
-            response=await client.post('https://integrate.api.nvidia.com/v1/chat/completions',
-                headers={'Authorization':'Bearer '+settings.nvidia_api_key,'Content-Type':'application/json'},
-                json={'model':settings.ai_model,'messages':[{'role':'system','content':SYSTEM},
-                    {'role':'user','content':json.dumps({'registros':context,'pregunta':question},ensure_ascii=False)}],
-                    'max_tokens':600,'temperature':0.2,'stream':False})
-            response.raise_for_status()
-            text=response.json()['choices'][0]['message']['content']
-            if not isinstance(text,str) or not text.strip(): raise ValueError('Empty content')
-            return text.strip()[:5000]
-        except (httpx.HTTPError,ValueError,KeyError,IndexError,TypeError):
-            raise AppError(status_code=503,code='AI_UNAVAILABLE',message='El asistente no está disponible. Inténtalo más tarde.') from None
+    try:
+        async with asyncio.timeout(settings.ai_timeout_seconds):
+            async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
+                response=await client.post('https://integrate.api.nvidia.com/v1/chat/completions',
+                    headers={'Authorization':'Bearer '+settings.nvidia_api_key,'Content-Type':'application/json'},
+                    json={'model':settings.ai_model,'messages':[{'role':'system','content':SYSTEM},
+                        {'role':'user','content':json.dumps({'registros':context,'pregunta':question},ensure_ascii=False)}],
+                        'max_tokens':600,'temperature':0.2,'stream':False})
+                response.raise_for_status()
+                text=response.json()['choices'][0]['message']['content']
+                if not isinstance(text,str) or not text.strip():
+                    raise ValueError('Empty content')
+                return text.strip()[:5000]
+    except (TimeoutError, httpx.TimeoutException):
+        code = 'AI_TIMEOUT'
+        message = 'El asistente tardó demasiado en responder. Inténtalo más tarde.'
+        logger.warning('NVIDIA request failed: timeout')
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in (401, 403):
+            code = 'AI_AUTHENTICATION_FAILED'
+        elif status in (402, 429):
+            code = 'AI_QUOTA_OR_RATE_LIMIT'
+        elif status in (400, 404, 422):
+            code = 'AI_INVALID_REQUEST'
+        else:
+            code = 'AI_UNAVAILABLE'
+        message = 'El asistente no está disponible. Inténtalo más tarde.'
+        logger.warning('NVIDIA request failed: upstream_status=%s category=%s', status, code)
+    except httpx.HTTPError:
+        code = 'AI_UNAVAILABLE'
+        message = 'El asistente no está disponible. Inténtalo más tarde.'
+        logger.warning('NVIDIA request failed: transport_error')
+    except (ValueError, KeyError, IndexError, TypeError):
+        code = 'AI_INVALID_RESPONSE'
+        message = 'El asistente no pudo completar la respuesta. Inténtalo más tarde.'
+        logger.warning('NVIDIA request failed: invalid_response')
+    # No registrar excepciones crudas, cabeceras, claves, preguntas ni expedientes.
+    raise AppError(status_code=503, code=code, message=message) from None
 
 @router.post('/patients/{patient_id}/assistant/messages',dependencies=[Depends(simple_rate_limit(max_requests=10,window_seconds=3600))])
 async def assistant(patient_id:UUID,payload:Question,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
