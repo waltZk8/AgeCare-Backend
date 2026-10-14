@@ -11,15 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import get_settings
+from app.core.database_connection import connection_options
 
 settings = get_settings()
 
 # echo=db_echo permite ver el SQL generado en desarrollo sin tocar código.
 # pool_pre_ping evita errores por conexiones cortadas por el firewall/idle
 # timeout de Azure Database for PostgreSQL Flexible Server.
+database_url, connect_args = connection_options(settings.database_url, settings.database_ssl)
 engine = create_async_engine(
-    settings.database_url,
+    database_url,
     echo=settings.db_echo,
+    connect_args=connect_args,
     pool_pre_ping=True,
     future=True,
 )

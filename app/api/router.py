@@ -17,3 +17,9 @@ api_v1_router = APIRouter()
 
 api_v1_router.include_router(auth_router)
 api_v1_router.include_router(patients_router)
+
+from app.features.account_router import router as account_router
+api_v1_router.include_router(account_router)
+
+from app.features.assistant_router import router as assistant_router
+api_v1_router.include_router(assistant_router)

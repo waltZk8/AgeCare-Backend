@@ -20,7 +20,7 @@ from logging.config import fileConfig
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
 
@@ -30,6 +30,7 @@ from alembic import context
 # completo antes de que Alembic compare el esquema contra la base de datos.
 from app.core.config import get_settings
 from app.core.database import Base
+from app.core.database_connection import connection_options
 import app.models  # noqa: F401  (registra User, Patient, PatientMember)
 
 # Objeto de configuración de Alembic (lee alembic.ini).
@@ -46,7 +47,7 @@ target_metadata = Base.metadata
 # Inyecta la URL real (desde variables de entorno) en la configuración de
 # Alembic, sobrescribiendo el `sqlalchemy.url` vacío de alembic.ini.
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url)
+database_url, connect_args = connection_options(settings.database_url, settings.database_ssl)
 
 
 def run_migrations_offline() -> None:
@@ -55,9 +56,8 @@ def run_migrations_offline() -> None:
     real (útil para revisar el DDL antes de aplicarlo, o para pipelines que
     aplican el .sql generado por separado).
     """
-    url = config.get_main_option("sqlalchemy.url")
     context.configure(
-        url=url,
+        url=database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -83,9 +83,9 @@ async def run_migrations_online() -> None:
     `poolclass=pool.NullPool`: Alembic abre una única conexión de corta vida
     para migrar; no tiene sentido mantener un pool de conexiones para eso.
     """
-    connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_async_engine(
+        database_url,
+        connect_args=connect_args,
         poolclass=pool.NullPool,
     )
 

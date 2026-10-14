@@ -1,5 +1,9 @@
 # AgeCare — Backend (Hito 1 / MVP)
 
+## Actualización: Neon, Render y preparación del asistente
+
+El incremento actual agrega login, cuenta autenticada, listado de pacientes por membresía, conexión TLS compatible con Neon para la API y Alembic, `/ready` y un adaptador NVIDIA deshabilitado por defecto. Ver [DEPLOY_RENDER.md](DEPLOY_RENDER.md) para los pasos actuales, pruebas y límites. La interfaz web de Vercel todavía usa datos locales y requiere una integración posterior. El resto de este README conserva el contexto del hito inicial; las validaciones históricas allí descritas no prueban la conexión actual con Neon.
+
 API REST de AgeCare construida con **FastAPI + SQLAlchemy 2 (async) + PostgreSQL + Alembic**,
 implementando el primer hito: fundaciones del proyecto, conexión a base de datos, y los
 módulos core `auth` y `patients`.
