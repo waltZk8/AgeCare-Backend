@@ -47,6 +47,10 @@ Endpoint: `POST /api/v1/patients/{patient_id}/assistant/messages`, autenticado. 
 
 La espera total del proveedor es de 60 segundos por defecto, ajustable mediante AI_TIMEOUT_SECONDS (10–120). No hay reintentos automáticos. Una solicitud sin streaming puede tardar en entregar toda la respuesta: el cliente de la app deberá tener un plazo compatible y mostrar un estado de espera/cancelación.
 
+Para `nvidia/nemotron-3.5-lightning-30b-a3b`, la petición incluye `chat_template_kwargs.enable_thinking=false`: el asistente organiza registros y necesita respuestas finales breves, no trazas de razonamiento. El límite de 600 tokens se mantiene. Nunca se reemplaza una respuesta vacía por el razonamiento interno. Una salida con finish_reason=length se rechaza como AI_OUTPUT_TRUNCATED; una respuesta 202 se identifica como AI_PROVIDER_PENDING.
+
+Referencia del parámetro: https://docs.nvidia.com/nim/large-language-models/2.0.10/get-started/advanced/get-started-nemotron-3.5-lightning.html
+
 Errores diagnósticos: AI_TIMEOUT (plazo vencido), AI_AUTHENTICATION_FAILED (401/403 del proveedor: revisar clave y permisos), AI_QUOTA_OR_RATE_LIMIT (402/429: revisar acceso/cuota), AI_INVALID_REQUEST (400/404/422: revisar modelo/petición), AI_INVALID_RESPONSE (sin contenido final válido), AI_UNAVAILABLE (otros fallos). El servidor registra solo categorías y códigos HTTP; nunca cuerpos del proveedor, claves ni expedientes.
 
 Prueba auxiliar: `.venv/Scripts/python.exe scripts/probar_nvidia.py --model "identificador-exacto"`. Solicita la clave de forma oculta si no está en el entorno; no la guarda.
