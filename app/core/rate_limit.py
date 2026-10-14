@@ -22,8 +22,9 @@ from fastapi import Request
 
 from app.core.exceptions import rate_limited
 
-# ip -> lista de timestamps (epoch, segundos) de peticiones recientes.
-_hits: dict[str, list[float]] = defaultdict(list)
+# Método + ruta parametrizada + IP: cada endpoint conserva su propia ventana.
+# La ruta parametrizada evita evadir el límite cambiando el ID del paciente.
+_hits: dict[tuple[str, str, str], list[float]] = defaultdict(list)
 
 
 def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
@@ -34,15 +35,17 @@ def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
 
     async def _dependency(request: Request) -> None:
         client_ip = request.client.host if request.client else "unknown"
+        route_path = getattr(request.scope.get("route"), "path", request.url.path)
+        bucket = (request.method, route_path, client_ip)
         now = time.monotonic()
         window_start = now - window_seconds
 
         # Descarta timestamps fuera de la ventana deslizante.
-        recent = [t for t in _hits[client_ip] if t > window_start]
+        recent = [t for t in _hits[bucket] if t > window_start]
         if len(recent) >= max_requests:
             raise rate_limited()
 
         recent.append(now)
-        _hits[client_ip] = recent
+        _hits[bucket] = recent
 
     return _dependency
