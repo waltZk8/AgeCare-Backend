@@ -23,17 +23,32 @@ SYSTEM='''Eres el asistente de organización de AgeCare. Responde en español, c
 
 async def generate_answer(context:dict,question:str)->str:
     settings=get_settings()
+    payload = {'model':settings.ai_model,'messages':[{'role':'system','content':SYSTEM},
+        {'role':'user','content':json.dumps({'registros':context,'pregunta':question},ensure_ascii=False)}],
+        'max_tokens':600,'temperature':0.2,'stream':False}
+    if settings.ai_model == 'nvidia/nemotron-3.5-lightning-30b-a3b':
+        # NVIDIA recomienda desactivar thinking para resúmenes breves:
+        # el presupuesto de salida queda disponible para la respuesta final.
+        payload['chat_template_kwargs'] = {'enable_thinking': False}
     # Host fijado: ningún cliente puede elegir un servidor al que reenviar la clave.
     try:
         async with asyncio.timeout(settings.ai_timeout_seconds):
             async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
                 response=await client.post('https://integrate.api.nvidia.com/v1/chat/completions',
                     headers={'Authorization':'Bearer '+settings.nvidia_api_key,'Content-Type':'application/json'},
-                    json={'model':settings.ai_model,'messages':[{'role':'system','content':SYSTEM},
-                        {'role':'user','content':json.dumps({'registros':context,'pregunta':question},ensure_ascii=False)}],
-                        'max_tokens':600,'temperature':0.2,'stream':False})
+                    json=payload)
                 response.raise_for_status()
-                text=response.json()['choices'][0]['message']['content']
+                if response.status_code == 202:
+                    logger.warning('NVIDIA request failed: provider_pending')
+                    raise AppError(status_code=503, code='AI_PROVIDER_PENDING', message='El proveedor aún no completó la consulta. Inténtalo más tarde.')
+                choice = response.json()['choices'][0]
+                finish_reason = choice.get('finish_reason')
+                safe_reason = finish_reason if finish_reason in ('stop', 'length', 'tool_calls', 'content_filter') else 'unknown'
+                logger.info('NVIDIA response: status=%s finish_reason=%s', response.status_code, safe_reason)
+                if finish_reason == 'length':
+                    raise AppError(status_code=503, code='AI_OUTPUT_TRUNCATED', message='El asistente no pudo completar la respuesta. Inténtalo más tarde.')
+                # Nunca sustituir la respuesta final por el razonamiento interno.
+                text=choice['message']['content']
                 if not isinstance(text,str) or not text.strip():
                     raise ValueError('Empty content')
                 return text.strip()[:5000]
