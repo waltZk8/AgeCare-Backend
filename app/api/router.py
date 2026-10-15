@@ -31,3 +31,5 @@ from app.features.shared_care import router as shared_care_router
 api_v1_router.include_router(shared_care_router)
 from app.features.marketplace import router as marketplace_router
 api_v1_router.include_router(marketplace_router)
+from app.features.routine import router as routine_router
+api_v1_router.include_router(routine_router)
