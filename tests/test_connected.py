@@ -18,7 +18,7 @@ class ConnectedTests(unittest.TestCase):
         _hits.clear()
         self.user=SimpleNamespace(id=uuid4(),full_name='Familia de prueba',email='familia@example.com')
         self.patient=SimpleNamespace(id=uuid4(),full_name='Paciente ficticio',birth_date=date(1948,1,1),conditions=['Condición de ejemplo'],notes='Nota ficticia')
-        self.db=SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[(self.patient,RoleType.FAMILY,True)])))
+        self.db=SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[(self.patient,RoleType.FAMILY,True)])),scalars=AsyncMock(return_value=[]))
         async def db():yield self.db
         app.dependency_overrides[get_db]=db
         self.client=TestClient(app)
@@ -56,5 +56,5 @@ class ConnectedTests(unittest.TestCase):
         with patch('app.features.assistant_router.get_settings',return_value=settings),patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(return_value=self.patient)),patch('app.features.assistant_router.generate_answer',new=AsyncMock(return_value='Resumen basado en la ficha.')) as provider:
             r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Resume la ficha'})
             self.assertEqual(r.status_code,200);self.assertTrue(r.json()['sources'])
-            context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil'})
+            context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil','controles_registrados'})
             self.assertNotIn(self.patient.full_name,str(context));self.assertNotIn(self.user.email,str(context))
