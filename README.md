@@ -2,7 +2,7 @@
 
 ## Actualización: Neon, Render y preparación del asistente
 
-El incremento actual agrega login, cuenta autenticada, listado de pacientes por membresía, conexión TLS compatible con Neon para la API y Alembic, `/ready` y un adaptador NVIDIA deshabilitado por defecto. Ver [DEPLOY_RENDER.md](DEPLOY_RENDER.md) para los pasos actuales, pruebas y límites. La interfaz web de Vercel todavía usa datos locales y requiere una integración posterior. El resto de este README conserva el contexto del hito inicial; las validaciones históricas allí descritas no prueban la conexión actual con Neon.
+La integración actual incluye cuentas/perfiles, confirmación de correo, membresías/invitaciones, chat, controles y fotos del círculo. El marketplace añade perfiles voluntarios y consultas privadas Familia–Cuidador: ver [MARKETPLACE.md](MARKETPLACE.md). La web conectada usa esta API. [DEPLOY_RENDER.md](DEPLOY_RENDER.md) documenta infraestructura y límites; [FOTOS_Y_CONTROLES.md](FOTOS_Y_CONTROLES.md) describe la galería y controles. El resto de este README conserva el contexto del hito inicial; sus validaciones históricas no sustituyen las pruebas de los incrementos actuales.
 
 API REST de AgeCare construida con **FastAPI + SQLAlchemy 2 (async) + PostgreSQL + Alembic**,
 implementando el primer hito: fundaciones del proyecto, conexión a base de datos, y los

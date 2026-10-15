@@ -1,0 +1,198 @@
+"""Marketplace autenticado, sin concesión de membresías clínicas."""
+from typing import Literal
+from uuid import UUID
+from fastapi import APIRouter, Depends, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import or_, select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.api.deps import get_current_user
+from app.core.database import get_db
+from app.core.exceptions import AppError, forbidden, not_found
+from app.core.rate_limit import simple_rate_limit
+from app.models.enums import RoleType
+from app.models.user import User
+from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage
+
+
+async def market_user(response: Response, user: User = Depends(get_current_user)):
+    response.headers['Cache-Control'] = 'private, no-store'
+    if user.profile_role not in (RoleType.FAMILY, RoleType.CAREGIVER):
+        raise forbidden()
+    return user
+
+
+def confirmed(user):
+    if not user.email_verified:
+        raise AppError(403, 'EMAIL_NOT_VERIFIED', 'Confirma tu correo en Mi cuenta para publicar o enviar una consulta.')
+
+
+router = APIRouter(prefix='/marketplace', tags=['marketplace'])
+
+
+class ListingInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    display_name: str = Field(min_length=2, max_length=80)
+    commune: str = Field(min_length=2, max_length=80)
+    introduction: str = Field(min_length=10, max_length=1200)
+    services: str = Field(min_length=2, max_length=400)
+    availability: str = Field(min_length=2, max_length=200)
+    years_experience: int = Field(ge=0, le=60)
+    published: bool = False
+    version: int = Field(ge=0)
+
+
+def listing_dto(row, own=False):
+    data = {field: getattr(row, field) for field in ('display_name', 'commune', 'introduction', 'services', 'availability', 'years_experience')}
+    data['caregiver_id'] = row.user_id
+    if own:
+        data.update(published=row.published, version=row.version)
+    return data
+
+
+@router.get('/profile')
+async def own_profile(db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    if user.profile_role != RoleType.CAREGIVER:
+        raise forbidden()
+    row = await db.get(CaregiverListing, user.id)
+    return {'profile': listing_dto(row, True) if row else None}
+
+
+@router.put('/profile', dependencies=[Depends(simple_rate_limit(max_requests=10, window_seconds=60))])
+async def save_profile(payload: ListingInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    if user.profile_role != RoleType.CAREGIVER:
+        raise forbidden()
+    if payload.published:
+        confirmed(user)
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    row = await db.scalar(select(CaregiverListing).where(CaregiverListing.user_id == user.id).with_for_update())
+    if payload.version != (row.version if row else 0):
+        raise AppError(409, 'PROFILE_CHANGED', 'El perfil cambió. Actualiza antes de volver a guardarlo.')
+    if row is None:
+        row = CaregiverListing(user_id=user.id, version=0)
+        db.add(row)
+    for key, value in payload.model_dump(exclude={'version'}).items():
+        setattr(row, key, value)
+    row.version += 1
+    await db.commit()
+    return {'profile': listing_dto(row, True)}
+
+
+@router.get('/caregivers')
+async def catalog(q: str = Query('', max_length=80), page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    if user.profile_role != RoleType.FAMILY:
+        raise forbidden()
+    query = select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER)
+    if q.strip():
+        query = query.where(or_(func.lower(CaregiverListing.commune).contains(q.strip().lower(), autoescape=True), func.lower(CaregiverListing.services).contains(q.strip().lower(), autoescape=True)))
+    rows = list(await db.scalars(query.order_by(CaregiverListing.display_name, CaregiverListing.user_id).offset((page-1)*20).limit(21)))
+    return {'items': [listing_dto(row) for row in rows[:20]], 'has_more': len(rows)>20}
+
+
+class MessageInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=2000)
+    client_id: UUID
+
+
+class StartInput(MessageInput):
+    caregiver_id: UUID
+
+
+class StateInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['accepted', 'discarded']
+    version: int = Field(ge=1)
+
+
+def inquiry_dto(row):
+    return {'inquiry_id': row.id, 'status': row.status, 'version': row.version, 'created_at': row.created_at}
+
+
+async def participant(db, inquiry_id, user, lock=False):
+    query = select(CareInquiry).where(CareInquiry.id == inquiry_id, or_(CareInquiry.family_id == user.id, CareInquiry.caregiver_id == user.id))
+    row = await db.scalar(query.with_for_update() if lock else query)
+    if row is None:
+        raise not_found()
+    return row
+
+
+@router.post('/inquiries', dependencies=[Depends(simple_rate_limit(max_requests=5, window_seconds=60))])
+async def start(payload: StartInput, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    if user.profile_role != RoleType.FAMILY:
+        raise forbidden()
+    confirmed(user)
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    existing = await db.scalar(select(CareInquiry).where(CareInquiry.family_id == user.id, CareInquiry.caregiver_id == payload.caregiver_id))
+    if existing:
+        return {**inquiry_dto(existing), 'existing': True}
+    listing = await db.scalar(select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.user_id == payload.caregiver_id, CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER).with_for_update(of=CaregiverListing))
+    if listing is None:
+        raise not_found()
+    count = await db.scalar(select(func.count()).select_from(CareInquiry).where(CareInquiry.family_id == user.id))
+    if count >= 50:
+        raise AppError(409, 'INQUIRY_LIMIT', 'Alcanzaste el límite de 50 consultas del piloto.')
+    replay = await db.scalar(select(InquiryMessage.id).where(InquiryMessage.author_id == user.id, InquiryMessage.client_id == payload.client_id))
+    if replay:
+        raise AppError(409, 'MESSAGE_REUSED', 'Este envío ya se utilizó en otra consulta.')
+    row = CareInquiry(family_id=user.id, caregiver_id=payload.caregiver_id)
+    db.add(row)
+    await db.flush()
+    db.add(InquiryMessage(inquiry_id=row.id, author_id=user.id, client_id=payload.client_id, text=payload.text))
+    await db.commit()
+    response.status_code = 201
+    return {**inquiry_dto(row), 'existing': False}
+
+
+@router.get('/inquiries')
+async def inbox(page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    rows = list(await db.scalars(select(CareInquiry).where(or_(CareInquiry.family_id == user.id, CareInquiry.caregiver_id == user.id)).order_by(CareInquiry.created_at.desc(), CareInquiry.id.desc()).offset((page-1)*20).limit(21)))
+    ids = {row.caregiver_id if user.id == row.family_id else row.family_id for row in rows[:20]}
+    names = dict((await db.execute(select(User.id, User.full_name).where(User.id.in_(ids)))).all()) if ids else {}
+    listings = dict((await db.execute(select(CaregiverListing.user_id, CaregiverListing.display_name).where(CaregiverListing.user_id.in_(ids)))).all()) if ids and user.profile_role == RoleType.FAMILY else {}
+    return {'items': [{**inquiry_dto(row), 'other_name': listings.get(row.caregiver_id) or names.get(row.caregiver_id if user.id == row.family_id else row.family_id, 'Integrante')} for row in rows[:20]], 'has_more': len(rows)>20}
+
+
+@router.get('/inquiries/{inquiry_id}/messages')
+async def history(inquiry_id: UUID, page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    row = await participant(db, inquiry_id, user)
+    rows = list(await db.scalars(select(InquiryMessage).where(InquiryMessage.inquiry_id == row.id).order_by(InquiryMessage.created_at.desc(), InquiryMessage.id.desc()).offset((page-1)*30).limit(31)))
+    return {**inquiry_dto(row), 'can_accept': row.family_id == user.id and row.status == 'responded', 'items': [{'message_id': message.id, 'text': message.text, 'is_mine': message.author_id == user.id, 'created_at': message.created_at} for message in reversed(rows[:30])], 'has_more': len(rows)>30}
+
+
+@router.post('/inquiries/{inquiry_id}/messages', dependencies=[Depends(simple_rate_limit(max_requests=30, window_seconds=60))])
+async def send(inquiry_id: UUID, payload: MessageInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    confirmed(user)
+    # Serializa también la clave de reintento por autor, incluso entre consultas.
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    row = await participant(db, inquiry_id, user, lock=True)
+    old = await db.scalar(select(InquiryMessage).where(InquiryMessage.author_id == user.id, InquiryMessage.client_id == payload.client_id))
+    if old:
+        if old.inquiry_id != row.id or old.text != payload.text:
+            raise AppError(409, 'MESSAGE_REUSED', 'Este identificador ya corresponde a otro envío.')
+        return {'message_id': old.id}
+    if row.status in ('accepted', 'discarded'):
+        raise AppError(409, 'INQUIRY_CLOSED', 'Esta consulta está cerrada; puedes revisar su historial.')
+    count = await db.scalar(select(func.count()).select_from(InquiryMessage).where(InquiryMessage.inquiry_id == row.id))
+    if count >= 300:
+        raise AppError(409, 'MESSAGE_LIMIT', 'Esta consulta alcanzó el límite de mensajes del piloto.')
+    message = InquiryMessage(inquiry_id=row.id, author_id=user.id, client_id=payload.client_id, text=payload.text)
+    db.add(message)
+    if row.caregiver_id == user.id and row.status == 'pending':
+        row.status = 'responded'
+    row.version += 1
+    await db.commit()
+    return {'message_id': message.id}
+
+
+@router.patch('/inquiries/{inquiry_id}')
+async def change_state(inquiry_id: UUID, payload: StateInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+    confirmed(user)
+    row = await participant(db, inquiry_id, user, lock=True)
+    if row.version != payload.version:
+        raise AppError(409, 'INQUIRY_CHANGED', 'Hay cambios nuevos. Actualiza la conversación antes de cerrarla.')
+    if row.status in ('accepted', 'discarded') or (payload.status == 'accepted' and (row.family_id != user.id or row.status != 'responded')):
+        raise AppError(409, 'INVALID_TRANSITION', 'Ese cambio de estado no está disponible para esta consulta.')
+    row.status = payload.status
+    row.version += 1
+    await db.commit()
+    return inquiry_dto(row)
