@@ -56,5 +56,5 @@ class ConnectedTests(unittest.TestCase):
         with patch('app.features.assistant_router.get_settings',return_value=settings),patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(return_value=self.patient)),patch('app.features.assistant_router.generate_answer',new=AsyncMock(return_value='Resumen basado en la ficha.')) as provider:
             r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Resume la ficha'})
             self.assertEqual(r.status_code,200);self.assertTrue(r.json()['sources'])
-            context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil','controles_registrados'})
+            context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil','controles_registrados','rutina_registrada'})
             self.assertNotIn(self.patient.full_name,str(context));self.assertNotIn(self.user.email,str(context))

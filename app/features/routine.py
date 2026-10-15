@@ -1,0 +1,163 @@
+"""Rutina compartida con autorización por membresía y horarios de Santiago."""
+from datetime import date, time, datetime, timedelta, timezone
+from importlib.resources import files
+from typing import Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+from fastapi import APIRouter, Depends, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.api.deps import get_current_user
+from app.core.database import get_db
+from app.core.exceptions import AppError, forbidden, not_found
+from app.core.rate_limit import simple_rate_limit
+from app.features.circle_router import member
+from app.models.enums import RoleType
+from app.models.patient import Patient
+from app.models.routine import RoutineActivity
+from app.models.user import User
+
+with files('tzdata.zoneinfo').joinpath('America', 'Santiago').open('rb') as zone_file:
+    SANTIAGO = ZoneInfo.from_file(zone_file, key='America/Santiago')
+UTC = timezone.utc
+router = APIRouter(prefix='/patients/{patient_id}/activities', tags=['routine'])
+EDITORS = (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.DOCTOR)
+
+
+def local_instant(day, clock):
+    if clock.tzinfo is not None or clock.second or clock.microsecond:
+        raise ValueError('Indica hora y minutos, sin zona horaria ni segundos.')
+    naive = datetime.combine(day, clock)
+    first = naive.replace(tzinfo=SANTIAGO, fold=0)
+    if first.astimezone(UTC).astimezone(SANTIAGO).replace(tzinfo=None) != naive:
+        raise ValueError('Esa hora no existe por el cambio de hora de Santiago. Elige otra hora.')
+    if first.utcoffset() != naive.replace(tzinfo=SANTIAGO, fold=1).utcoffset():
+        raise ValueError('Esa hora se repite por el cambio de hora de Santiago. Elige una hora fuera del cambio.')
+    return first.astimezone(UTC)
+
+
+class ActivityInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    title: str = Field(min_length=2, max_length=120)
+    notes: str = Field(default='', max_length=1200)
+    activity_date: date = Field(ge=date(2000,1,1), le=date(2100,12,31))
+    activity_time: time
+
+    @model_validator(mode='after')
+    def validate_clock(self):
+        try:
+            local_instant(self.activity_date, self.activity_time)
+        except ValueError as error:
+            raise AppError(422,'INVALID_ACTIVITY_TIME',str(error)) from None
+        return self
+
+
+class ActivityCreate(ActivityInput):
+    client_id: UUID
+
+
+class ActivityEdit(ActivityInput):
+    version: int = Field(ge=1)
+
+
+class ActivityStatus(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['pending','done']
+    version: int = Field(ge=1)
+
+
+def utc(value):
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def dto(row, membership, user):
+    scheduled = utc(row.scheduled_at).astimezone(SANTIAGO)
+    return {'activity_id':row.id, 'title':row.title, 'notes':row.notes,
+            'activity_date':scheduled.date(), 'activity_time':scheduled.strftime('%H:%M'),
+            'scheduled_at':utc(row.scheduled_at), 'timezone':'America/Santiago',
+            'status':'done' if row.completed_at else 'pending', 'version':row.version,
+            'completed_at':utc(row.completed_at) if row.completed_at else None,
+            'can_edit':membership.role in EDITORS,
+            'can_change_status':membership.role in EDITORS or not row.completed_at or row.completed_by == user.id}
+
+
+@router.get('')
+async def activities(patient_id: UUID, response: Response, on: date | None = Query(None,ge=date(2000,1,1),le=date(2100,12,31)), page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    membership = await member(db, patient_id, user)
+    day = on or datetime.now(UTC).astimezone(SANTIAGO).date()
+    start = datetime.combine(day,time.min,tzinfo=SANTIAGO).astimezone(UTC)
+    end = datetime.combine(day+timedelta(days=1),time.min,tzinfo=SANTIAGO).astimezone(UTC)
+    rows = list(await db.scalars(select(RoutineActivity).where(RoutineActivity.patient_id == patient_id, RoutineActivity.scheduled_at >= start, RoutineActivity.scheduled_at < end).order_by(RoutineActivity.scheduled_at, RoutineActivity.id).offset((page-1)*20).limit(21)))
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'items':[dto(row,membership,user) for row in rows[:20]], 'has_more':len(rows)>20,
+            'can_edit':membership.role in EDITORS, 'date':day, 'timezone':'America/Santiago'}
+
+
+@router.post('',status_code=201,dependencies=[Depends(simple_rate_limit(max_requests=15, window_seconds=60))])
+async def create(patient_id: UUID, payload: ActivityCreate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    membership = await member(db,patient_id,user)
+    if membership.role not in EDITORS:
+        raise forbidden()
+    await db.scalar(select(Patient.id).where(Patient.id == patient_id).with_for_update())
+    scheduled = local_instant(payload.activity_date,payload.activity_time)
+    existing = await db.scalar(select(RoutineActivity).where(RoutineActivity.patient_id == patient_id, RoutineActivity.client_id == payload.client_id))
+    if existing:
+        if existing.author_id != user.id or existing.title != payload.title or existing.notes != payload.notes or utc(existing.scheduled_at) != scheduled:
+            raise AppError(409,'ACTIVITY_RETRY_CHANGED','Ese envío ya corresponde a otra actividad. Actualiza antes de repetirlo.')
+        return dto(existing,membership,user)
+    count = await db.scalar(select(func.count()).select_from(RoutineActivity).where(RoutineActivity.patient_id == patient_id))
+    if count >= 1000:
+        raise AppError(409,'ACTIVITY_LIMIT','Este círculo alcanzó el límite de 1000 actividades del piloto.')
+    row = RoutineActivity(patient_id=patient_id,author_id=user.id,client_id=payload.client_id,title=payload.title,notes=payload.notes,scheduled_at=scheduled)
+    db.add(row)
+    await db.commit()
+    return dto(row,membership,user)
+
+
+async def locked(db,patient_id,activity_id,version):
+    row = await db.scalar(select(RoutineActivity).where(RoutineActivity.id == activity_id,RoutineActivity.patient_id == patient_id).with_for_update())
+    if row is None:
+        raise not_found()
+    if row.version != version:
+        raise AppError(409,'ACTIVITY_CHANGED','Otra persona cambió esta actividad. Actualiza la rutina antes de continuar.')
+    return row
+
+
+@router.patch('/{activity_id}')
+async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    membership = await member(db,patient_id,user)
+    if membership.role not in EDITORS:
+        raise forbidden()
+    row = await locked(db,patient_id,activity_id,payload.version)
+    if row.completed_at:
+        raise AppError(409,'ACTIVITY_COMPLETED','Vuelve la actividad a Pendiente antes de cambiar su contenido.')
+    row.title,row.notes,row.scheduled_at = payload.title,payload.notes,local_instant(payload.activity_date,payload.activity_time)
+    row.version += 1
+    await db.commit()
+    return dto(row,membership,user)
+
+
+@router.patch('/{activity_id}/status')
+async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivityStatus, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    membership = await member(db,patient_id,user)
+    row = await locked(db,patient_id,activity_id,payload.version)
+    if membership.role not in EDITORS and row.completed_at and row.completed_by != user.id:
+        raise forbidden()
+    if payload.status == ('done' if row.completed_at else 'pending'):
+        return dto(row,membership,user)
+    row.completed_at = datetime.now(UTC) if payload.status == 'done' else None
+    row.completed_by = user.id if payload.status == 'done' else None
+    row.version += 1
+    await db.commit()
+    return dto(row,membership,user)
+
+
+@router.delete('/{activity_id}',status_code=204)
+async def delete(patient_id: UUID, activity_id: UUID, version: int = Query(...,ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    membership = await member(db,patient_id,user)
+    if membership.role not in EDITORS:
+        raise forbidden()
+    row = await locked(db,patient_id,activity_id,version)
+    await db.delete(row)
+    await db.commit()
