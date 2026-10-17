@@ -1,14 +1,16 @@
 # Perfiles, círculo, chat y confirmación de correo
 
+**Estado:** incorporado en la línea publicada (Backend #5 y ajuste #6). Contrato vigente; las pruebas numeradas más abajo corresponden al incremento en que se registraron. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+
 ## Alcance
 
-Registro con perfil declarado Familia, Cuidador, Médico o Adulto mayor. Elegir un perfil no concede acceso a una persona: cada recurso valida su membresía. Familia inicia un círculo al crear la ficha; el responsable invita a los demás por correo y rol. Aceptar la invitación exige correo confirmado, destinatario coincidente, token vigente y no utilizado. Un perfil Médico declarado no acredita una habilitación profesional.
+Registro con perfil declarado Familia, Cuidador, Médico o Adulto mayor. Elegir un perfil no concede acceso a una persona: cada recurso valida su membresía. Familia inicia un círculo al crear la ficha; el responsable genera un código ligado al correo y rol del destinatario y lo comparte por separado. Aceptar la invitación exige correo confirmado, destinatario coincidente, token vigente y no utilizado. Un perfil Médico declarado no acredita una habilitación profesional.
 
-Chat textual compartido por círculo, guardado en PostgreSQL. Autor y rol se obtienen de la sesión/membresía, nunca del cliente. Lectura paginada de 30 mensajes (máximo configurable 100); el frontend consulta novedades cada cinco segundos mientras la sección está abierta. No se han implementado audio, adjuntos, marketplace, moderación, revocación de integrantes ni notificaciones push.
+Chat textual compartido por círculo, guardado en PostgreSQL. Autor y rol se obtienen de la sesión/membresía, nunca del cliente. Lectura paginada de 30 mensajes (máximo configurable 100); el frontend consulta novedades cada cinco segundos mientras la sección está abierta. Audio, adjuntos del chat, moderación, revocación de integrantes y notificaciones push siguen pendientes. El marketplace está publicado como un módulo separado.
 
 ## Correo
 
-Se integra Brevo por su API HTTPS, porque Render Free bloquea SMTP en los puertos 25, 465 y 587. El proveedor/remitente debe ser habilitado por el usuario. No se creó una cuenta de Brevo ni se envió correo real en estas pruebas.
+Se integra Brevo por su API HTTPS, para enviar desde el backend sin exponer credenciales al cliente. El proveedor/remitente se configura del lado del servidor. Las pruebas automatizadas sustituyen el envío; la recepción y confirmación reales fueron comprobadas por el usuario en el piloto.
 
 Plantilla: saludo personalizado, logo AgeCare servido desde el origen público, colores azul/lavanda/amarillo, enlace Confirmar mi correo y versión de texto. El cliente de correo puede bloquear imágenes externas; el nombre AgeCare también está escrito en texto.
 
@@ -27,14 +29,15 @@ La respuesta `confirmation_status=sent` significa aceptación por el proveedor, 
 
 Mantener las variables de Neon, JWT y NVIDIA existentes. No poner claves en código ni compartirlas en el chat.
 
-## Orden de despliegue y revisión
+## Configuración y revisión
 
-1. Revisar/fusionar el PR del backend. El comando existente `python -m alembic upgrade head && ...` aplica la migración antes de arrancar. Añade columnas/tablas; las cuentas y fichas existentes se conservan. Las cuentas anteriores quedan con perfil Familia y correo pendiente.
-2. Esperar Render Live. Revisar el Preview del PR #2 actualizado del frontend. Requiere esta API; las pantallas de perfil/chat nuevas no están completas con el backend anterior.
-3. Crear cuenta gratuita de Brevo y completar su habilitación transaccional y verificación de remitente. Si usa un dominio propio, requiere su autenticación; un dominio institucional no debe considerarse controlado por el alumno.
-4. Configurar las variables privadas. Para revisar el correo antes de fusionar el frontend, APP_PUBLIC_URL puede ser el origen del Preview; ese Preview exige acceso de Vercel. Después cambiarlo al dominio de producción.
-5. Solicitar confirmación desde Más → Mi cuenta. Verificar recepción real, enlace, mensaje de confirmación y reenvío. Registrar cuatro cuentas ficticias, confirmar cada correo, invitar e intercambiar mensajes. Comprobar que otra cuenta no ve el círculo.
-6. Solo después fusionar el frontend y comprobar otra vez el recorrido en producción. Todavía no se genera una APK ni se completan los módulos clínicos/calendario.
+El módulo ya forma parte de main. Para cambios posteriores, publicar primero el backend y comprobar su despliegue antes de una interfaz dependiente.
+
+1. Comprobar remitente y API de Brevo habilitados; revisar variables privadas y origen público HTTPS de la web.
+2. En Más → Mi cuenta, solicitar confirmación y comprobar recepción, enlace, estado confirmado y reenvío. La protección de un Preview es independiente de la cuenta AgeCare.
+3. Generar una invitación para otra cuenta ficticia, compartir el código, aceptarlo con el destinatario confirmado e intercambiar mensajes. Una cuenta ajena no debe leer el círculo.
+
+La confirmación por correo funciona mediante enlace; la invitación al círculo utiliza un código compartido por el responsable. No existe envío automático del correo de invitación. Los controles y la rutina actuales se describen en sus módulos; la APK sigue pendiente.
 
 ## Pruebas locales
 

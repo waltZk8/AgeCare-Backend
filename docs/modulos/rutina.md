@@ -1,5 +1,7 @@
 # Rutina compartida — 15 de octubre de 2026
 
+**Estado:** publicado mediante Backend #9 y Frontend #7. El total de 61 pruebas pertenece a esta entrega; no se atribuyen a main los resultados del borrador de pulsera. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+
 ## Alcance y permisos
 
 Actividades cotidianas por paciente, con título, fecha, hora de Santiago y notas opcionales. Familia, Cuidador y Médico integrantes crean, editan y eliminan. Adulto mayor consulta y puede marcar actividades como realizadas; puede deshacer su propia marca, pero no la de otra persona. Los editores pueden volver a Pendiente una actividad. No se edita el contenido de una actividad realizada sin volverla antes a Pendiente.

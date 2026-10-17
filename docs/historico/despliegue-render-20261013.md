@@ -1,3 +1,5 @@
+> **Documento histórico.** Configuración y validación del primer incremento conectado. Para la guía actual, consultar [despliegue Render](../despliegue-render.md).
+
 # AgeCare: primer backend conectado
 
 Este incremento prepara el servidor. No conecta automáticamente el MVP estático de Vercel y no convierte sus registros locales en registros compartidos.
