@@ -1,5 +1,7 @@
 # Fotos del círculo y controles por fecha
 
+**Estado:** publicado mediante Backend #7 y Frontend #4. La verificación descrita conserva la fecha y alcance del incremento. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+
 Incremento del 15 de octubre de 2026. Walter eligió registrar controles con fecha y notas, sin archivos. Las fotos familiares sí se cargan y se comparten entre cuentas autorizadas.
 
 ## Contratos
@@ -35,7 +37,7 @@ El asistente recibe también fecha/notas de hasta 20 controles del mismo pacient
 
 Migración aditiva `shared_care_20261014`, posterior a `circle_email_20261014`: crea care_controls, circle_photos y una fila de bloqueo de cuota. No modifica las fichas o correos existentes. El Start Command habitual `alembic upgrade head && uvicorn ...` aplica el esquema antes de iniciar el servidor. No necesita variables nuevas ni cuentas de almacenamiento adicionales.
 
-Orden: fusionar este backend y esperar Live; después revisar y fusionar el frontend dependiente. No se aplicó esta migración a Neon desde el agente.
+El incremento ya fue publicado mediante Backend #7 y Frontend #4. El registro de entrega documentó disponibilidad de las rutas y despliegue del frontend. Para cambios posteriores, comprobar primero backend y migración antes de publicar una interfaz dependiente.
 
 ## Verificación
 

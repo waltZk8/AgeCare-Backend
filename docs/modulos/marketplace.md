@@ -1,5 +1,7 @@
 # Marketplace Familia–Cuidador
 
+**Estado:** publicado mediante Backend #8 y Frontend #5; incorporación del cuidador completada en Frontend #6. La sección de despliegue describe el orden para posteriores cambios. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+
 ## Comportamiento
 
 Una cuenta Cuidador puede guardar un perfil y elegir explícitamente publicarlo. Requiere correo confirmado para publicar. Familia autenticada consulta el catálogo y busca por zona o servicio; no recibe correo, teléfono, pacientes ni membresías. Los nombres, experiencia, servicios y disponibilidad son declaraciones del autor, sin acreditación ni calificaciones inventadas.
