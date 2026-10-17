@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     email_enabled: bool = False
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
+    # Simulación voluntaria sin red. Spike requiere acceso ya autorizado sin costo.
+    wearable_simulation_enabled: bool = True
+    wearable_spike_enabled: bool = False
+    spike_application_id: int = Field(default=0, ge=0)
+    spike_hmac_key: SecretStr = SecretStr("")
     app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"
 
     @field_validator("app_public_url")

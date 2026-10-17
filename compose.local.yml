@@ -1,0 +1,45 @@
+# Entorno local aislado: no utiliza Neon, Render, Brevo ni Spike.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: agecare
+      POSTGRES_DB: agecare
+      POSTGRES_PASSWORD: ${AGECARE_DOCKER_DB_PASSWORD:?Define una clave local hexadecimal}
+    volumes:
+      - agecare_local_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agecare -d agecare"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  api:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://agecare:${AGECARE_DOCKER_DB_PASSWORD:?Define una clave local hexadecimal}@db:5432/agecare
+      DATABASE_SSL: "false"
+      JWT_SECRET: ${AGECARE_DOCKER_JWT_SECRET:?Define un secreto local de al menos 32 caracteres}
+      ENVIRONMENT: development
+      EMAIL_ENABLED: "false"
+      AI_ENABLED: "false"
+      WEARABLE_SIMULATION_ENABLED: "true"
+      WEARABLE_SPIKE_ENABLED: "false"
+      CORS_ORIGINS: '["http://localhost:8080","http://127.0.0.1:8080"]'
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+volumes:
+  agecare_local_data:

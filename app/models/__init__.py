@@ -20,5 +20,6 @@ from app.models.circle import CircleInvitation, CircleMessage, EmailConfirmation
 from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock  # noqa: F401
 from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage  # noqa: F401
 from app.models.routine import RoutineActivity  # noqa: F401
+from app.models.wearable import WearableConnection, WearableReading, WearableImport  # noqa: F401
 
 __all__ = ["User", "Patient", "PatientMember"]

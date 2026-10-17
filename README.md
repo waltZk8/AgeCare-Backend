@@ -1,5 +1,9 @@
 # AgeCare — Backend (Hito 1 / MVP)
 
+## Incremento propuesto: pulsera y entorno Docker local
+
+[WEARABLE.md](WEARABLE.md) describe la ingesta persistente y simulación sin costo, el conector Spike desactivado y las condiciones pendientes para acreditar la actividad 32. [DOCKER_LOCAL.md](DOCKER_LOCAL.md) prepara backend y PostgreSQL en contenedores; su ejecución aún no está verificada.
+
 ## Actualización: Neon, Render y preparación del asistente
 
 La integración actual incluye cuentas/perfiles, confirmación de correo, membresías/invitaciones, chat, controles y fotos del círculo. El marketplace añade perfiles voluntarios y consultas privadas Familia–Cuidador: ver [MARKETPLACE.md](MARKETPLACE.md). La web conectada usa esta API. [DEPLOY_RENDER.md](DEPLOY_RENDER.md) documenta infraestructura y límites; [FOTOS_Y_CONTROLES.md](FOTOS_Y_CONTROLES.md) describe la galería y controles. El resto de este README conserva el contexto del hito inicial; sus validaciones históricas no sustituyen las pruebas de los incrementos actuales.

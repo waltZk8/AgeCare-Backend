@@ -33,3 +33,5 @@ from app.features.marketplace import router as marketplace_router
 api_v1_router.include_router(marketplace_router)
 from app.features.routine import router as routine_router
 api_v1_router.include_router(routine_router)
+from app.features.wearable import router as wearable_router
+api_v1_router.include_router(wearable_router)
