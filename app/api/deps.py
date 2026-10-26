@@ -17,6 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.exceptions import unauthorized
 from app.core.security import TokenPayloadError, TokenType, decode_token
+from app.core.security import decode_payload
+from app.models.product import RefreshSession
+from datetime import datetime, timezone
 from app.models.user import User
 
 # auto_error=False: si falta el header devolvemos NUESTRO formato de error
@@ -39,12 +42,18 @@ async def get_current_user(
         raise unauthorized("Debes iniciar sesión para realizar esta acción.")
 
     try:
-        user_id: UUID = decode_token(credentials.credentials, expected_type=TokenType.ACCESS)
+        claims = decode_payload(credentials.credentials, expected_type=TokenType.ACCESS)
+        user_id: UUID = UUID(claims['sub'])
     except TokenPayloadError:
         raise unauthorized() from None
 
     user = await db.scalar(select(User).where(User.id == user_id))
     if user is None:
         raise unauthorized() from None
+
+    if claims.get('sid'):
+        active = await db.scalar(select(RefreshSession.id).where(RefreshSession.family_id==UUID(claims['sid']), RefreshSession.user_id==user_id, RefreshSession.revoked_at.is_(None), RefreshSession.used_at.is_(None), RefreshSession.expires_at > datetime.now(timezone.utc)).limit(1))
+        if active is None:
+            raise unauthorized('La sesión se cerró. Inicia sesión nuevamente.')
 
     return user

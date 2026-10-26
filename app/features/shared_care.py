@@ -1,4 +1,6 @@
 """Controles y fotos autorizados por membresía, sin URLs públicas."""
+from app.features.push import notify_members, notify_user
+
 import base64
 import binascii
 import io
@@ -6,7 +8,7 @@ import warnings
 from datetime import date
 from uuid import UUID
 import anyio
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response, BackgroundTasks
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
@@ -17,6 +19,7 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
+from app.core.capabilities import require_capability
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock
@@ -60,7 +63,7 @@ async def controls(patient_id: UUID, response: Response, page: int = Query(1, ge
 
 
 @router.post('/controls', status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=15, window_seconds=60))])
-async def create_control(patient_id: UUID, payload: ControlInput, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def create_control(patient_id: UUID, payload: ControlInput, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     editable(await member(db, patient_id, user))
     await db.scalar(select(Patient.id).where(Patient.id == patient_id).with_for_update())
     count = await db.scalar(select(func.count()).select_from(CareControl).where(CareControl.patient_id == patient_id))
@@ -70,6 +73,7 @@ async def create_control(patient_id: UUID, payload: ControlInput, db: AsyncSessi
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    background_tasks.add_task(notify_members,patient_id,user.id,'controls.write')
     return control_dto(row)
 
 
@@ -83,11 +87,12 @@ async def locked_control(db, patient_id, control_id, version):
 
 
 @router.patch('/controls/{control_id}')
-async def update_control(patient_id: UUID, control_id: UUID, payload: ControlUpdate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def update_control(patient_id: UUID, control_id: UUID, payload: ControlUpdate, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     editable(await member(db, patient_id, user))
     row = await locked_control(db, patient_id, control_id, payload.version)
     row.control_date, row.notes, row.version = payload.control_date, payload.notes, row.version+1
     await db.commit()
+    background_tasks.add_task(notify_members,patient_id,user.id,'controls.write')
     return control_dto(row)
 
 
@@ -130,6 +135,7 @@ def normalize_photo(raw: bytes) -> bytes:
 @router.get('/photos')
 async def photos(patient_id: UUID, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
+    require_capability(membership, 'photos.read')
     response.headers['Cache-Control'] = 'private, no-store'
     rows = await db.scalars(select(CirclePhoto).where(CirclePhoto.patient_id == patient_id).order_by(CirclePhoto.created_at.desc(), CirclePhoto.id.desc()).limit(20))
     return {'items': [{'photo_id': row.id, 'caption': row.caption, 'created_at': row.created_at,
@@ -138,7 +144,7 @@ async def photos(patient_id: UUID, response: Response, db: AsyncSession = Depend
 
 
 @router.post('/photos', status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=4, window_seconds=60))])
-async def upload_photo(patient_id: UUID, request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def upload_photo(patient_id: UUID, request: Request, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
     if membership.role != RoleType.FAMILY:
         raise forbidden()
@@ -165,12 +171,13 @@ async def upload_photo(patient_id: UUID, request: Request, db: AsyncSession = De
     photo = CirclePhoto(patient_id=patient_id, author_id=user.id, caption=payload.caption, image=encoded)
     db.add(photo)
     await db.commit()
+    background_tasks.add_task(notify_members,patient_id,user.id,'photos.read')
     return {'photo_id': photo.id}
 
 
 @router.get('/photos/{photo_id}')
 async def view_photo(patient_id: UUID, photo_id: UUID, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    await member(db, patient_id, user)
+    require_capability(await member(db, patient_id, user), 'photos.read')
     row = await db.scalar(select(CirclePhoto).options(undefer(CirclePhoto.image)).where(CirclePhoto.id == photo_id, CirclePhoto.patient_id == patient_id))
     if row is None:
         raise not_found()

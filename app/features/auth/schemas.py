@@ -32,6 +32,11 @@ class RegisterRequest(BaseModel):
     invitation_token: str | None = None
     locale: str = Field(default="es", max_length=8)
 
+    @field_validator('email')
+    @classmethod
+    def normalized_email(cls,value):
+        return str(value).casefold()
+
     @field_validator("password")
     @classmethod
     def password_must_be_strong(cls, v: str) -> str:
@@ -72,7 +77,12 @@ class LoginRequest(BaseModel):
     """Credenciales de POST /api/v1/auth/login."""
 
     email: EmailStr
-    password: str = Field(min_length=1)
+    password: str = Field(min_length=1,max_length=128)
+
+    @field_validator('email')
+    @classmethod
+    def normalized_email(cls,value):
+        return str(value).casefold()
 
 
 class LoginResponse(RegisterResponse):

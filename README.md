@@ -37,12 +37,16 @@ docs/            Arquitectura, despliegue, módulos y antecedentes
 - [Instalación local](docs/desarrollo-local.md)
 - [Despliegue en Render](docs/despliegue-render.md)
 
+## Correcciones del 26/10/2026
+
+[Detalle de permisos, sesiones, invitaciones, avisos, archivos y verificación](docs/correcciones-20261026.md). Esta guía actualiza el alcance de las referencias históricas siguientes.
+
 ## Estado de entrega
 
 La línea publicada incorpora los módulos anteriores hasta la rutina compartida: [PR #9](https://github.com/waltZk8/AgeCare-Backend/pull/9). Las comprobaciones registradas incluyen pruebas automatizadas y recorridos locales entre cuentas ficticias; no certifican validación clínica, concurrencia real en PostgreSQL ni una APK.
 
 Pulsera/Spike y la contenerización completa de API/base están propuestos en el [PR #10, en borrador](https://github.com/waltZk8/AgeCare-Backend/pull/10); no forman parte de esta entrega publicada. La base puede iniciarse localmente con el `docker-compose.yml` existente; eso no equivale a tener todo el proyecto validado en Docker.
 
-El piloto utiliza información ficticia. Siguen pendientes medicación y avisos conectados, recuperación de contraseña, revocación de sesiones y validación Android. Ver el [estado detallado](docs/estado-y-evidencia.md).
+El piloto utiliza información ficticia. Siguen pendientes medicación conectada, recuperación de contraseña y validación física Android/iOS. La corrección del 26/10 incorpora bandeja/push voluntario y sesiones revocables. Ver el [estado detallado](docs/estado-y-evidencia.md).
 
 Frontend asociado: [AgeCare-Frontend](https://github.com/waltZk8/AgeCare-Frontend).

@@ -3,10 +3,11 @@ Router del feature `auth`.
 
 Corresponde a `lib/features/auth/` del frontend: implementa registro y login.
 
-Refresh, logout y recuperación de contraseña permanecen pendientes.
+Incluye refresh rotatorio y logout revocable. Recuperación de contraseña pendiente.
 """
 import logging
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, status, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -15,6 +16,8 @@ from app.features.auth.schemas import LoginRequest, LoginResponse, RegisterReque
 from app.features.auth.service import login_user, register_user
 from app.features.email_confirmation import issue_confirmation
 from app.models.enums import RoleType
+from app.features.auth.sessions import request_origin, set_cookie, clear_cookie, refresh as rotate_session, revoke, COOKIE
+from app.core.exceptions import unauthorized
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -32,9 +35,12 @@ async def registration_options():
 )
 async def login(
     payload: LoginRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> LoginResponse:
-    user, access_token, refresh_token = await login_user(db, payload)
+    user, access_token, refresh_token = await login_user(db, payload, request_origin(request))
+    set_cookie(response, refresh_token)
     return LoginResponse(
         user_id=user.id,
         email=user.email,
@@ -58,13 +64,16 @@ async def login(
 )
 async def register(
     payload: RegisterRequest,
+    request: Request,
+    http_response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> RegisterResponse:
     """
     Crea una cuenta con el perfil seleccionado. El acceso a cada paciente
     se asigna mediante membresía; elegir un perfil no concede ese acceso.
     """
-    user, access_token, refresh_token = await register_user(db, payload)
+    user, access_token, refresh_token = await register_user(db, payload, request_origin(request))
+    set_cookie(http_response, refresh_token)
     response = RegisterResponse(
         user_id=user.id,
         email=user.email,
@@ -82,3 +91,28 @@ async def register(
         logging.getLogger("agecare.email").warning("confirmation_issue_failed")
         response.confirmation_status = "failed"
     return response
+
+
+class SessionToken(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    refresh_token: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
+@router.post('/refresh', dependencies=[Depends(simple_rate_limit(max_requests=30, window_seconds=60))])
+async def refresh_endpoint(request: Request, response: Response, payload: SessionToken | None = None, db: AsyncSession=Depends(get_db)):
+    explicit = bool(payload and payload.refresh_token)
+    token = payload.refresh_token if explicit else request.cookies.get(COOKIE)
+    if not token:
+        raise unauthorized('Inicia sesión para continuar.')
+    access, refresh_token = await rotate_session(db, token, request, explicit)
+    set_cookie(response, refresh_token)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'access_token':access, 'refresh_token':refresh_token}
+
+
+@router.post('/logout', status_code=204)
+async def logout_endpoint(request: Request, response: Response, payload: SessionToken | None = None, db: AsyncSession=Depends(get_db)):
+    explicit = bool(payload and payload.refresh_token)
+    token = payload.refresh_token if explicit else request.cookies.get(COOKIE)
+    await revoke(db, token, request, explicit)
+    clear_cookie(response)

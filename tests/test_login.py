@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -24,7 +24,7 @@ class LoginTests(unittest.TestCase):
 
     def setUp(self) -> None:
         _hits.clear()
-        self.db = SimpleNamespace(scalar=AsyncMock(return_value=self.user))
+        self.db = SimpleNamespace(scalar=AsyncMock(return_value=self.user),add=Mock(),commit=AsyncMock())
 
         async def override_db():
             yield self.db

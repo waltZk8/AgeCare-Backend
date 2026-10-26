@@ -3,7 +3,7 @@ Lógica de negocio del feature `auth`, separada del router HTTP para que el
 endpoint (app/features/auth/router.py) quede como una capa delgada de
 entrada/salida.
 """
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.core.exceptions import AppError
 from app.core.security import create_access_token, create_refresh_token, hash_password, verify_password
 from app.features.auth.schemas import LoginRequest, RegisterRequest
 from app.models.user import User
+from app.features.auth.sessions import issue
 
 
 # Mantiene un costo de verificación comparable cuando el correo no existe.
@@ -18,9 +19,9 @@ from app.models.user import User
 _DUMMY_PASSWORD_HASH = hash_password("agecare-nonexistent-account")
 
 
-async def login_user(db: AsyncSession, data: LoginRequest) -> tuple[User, str, str]:
+async def login_user(db: AsyncSession, data: LoginRequest, origin=None) -> tuple[User, str, str]:
     """Valida credenciales y emite una sesión sin revelar si el correo existe."""
-    user = await db.scalar(select(User).where(User.email == data.email))
+    user = await db.scalar(select(User).where(func.lower(User.email) == data.email.casefold()))
     password_hash = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
     password_valid = verify_password(data.password, password_hash)
 
@@ -31,10 +32,11 @@ async def login_user(db: AsyncSession, data: LoginRequest) -> tuple[User, str, s
             message="Correo o contraseña incorrectos.",
         )
 
-    return user, create_access_token(user.id), create_refresh_token(user.id)
+    access, refresh = await issue(db, user.id, origin)
+    return user, access, refresh
 
 
-async def register_user(db: AsyncSession, data: RegisterRequest) -> tuple[User, str, str]:
+async def register_user(db: AsyncSession, data: RegisterRequest, origin=None) -> tuple[User, str, str]:
     """
     Crea la cuenta de un usuario familiar y devuelve (usuario, access_token,
     refresh_token).
@@ -64,7 +66,7 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> tuple[User, 
     # el camino feliz. La UNIQUE constraint de la tabla (ver User.email)
     # sigue siendo la garantía real ante condiciones de carrera; por eso el
     # bloque try/except de abajo también existe.
-    existing = await db.scalar(select(User).where(User.email == data.email))
+    existing = await db.scalar(select(User).where(func.lower(User.email) == data.email.casefold()))
     if existing is not None:
         raise AppError(
             status_code=409,
@@ -98,6 +100,5 @@ async def register_user(db: AsyncSession, data: RegisterRequest) -> tuple[User, 
 
     await db.refresh(user)
 
-    access_token = create_access_token(user.id)
-    refresh_token = create_refresh_token(user.id)
+    access_token, refresh_token = await issue(db, user.id, origin)
     return user, access_token, refresh_token

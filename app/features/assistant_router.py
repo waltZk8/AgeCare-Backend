@@ -18,6 +18,8 @@ from app.models.user import User
 from app.models.shared_care import CareControl
 from app.models.routine import RoutineActivity
 from app.features.routine import SANTIAGO
+from app.features.assistant_records import requested_day, routine_question, records_answer
+from app.models.enums import RoleType
 
 router=APIRouter(tags=['assistant'])
 logger = logging.getLogger(__name__)
@@ -92,18 +94,32 @@ async def assistant(patient_id:UUID,payload:Question,db:AsyncSession=Depends(get
         raise AppError(status_code=503,code='AI_NOT_CONFIGURED',message='La IA todavía no está habilitada en el servidor.')
     # No enviar email, nombre, fecha de nacimiento ni identificador del paciente.
     context={'condiciones_registradas':patient.conditions[:20],'notas_del_perfil':(patient.notes or '')[:2000]}
-    controls=await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id).order_by(CareControl.control_date.desc(),CareControl.id).limit(20))
-    context['controles_registrados']=[{'fecha':row.control_date.isoformat(),'notas':row.notes[:1200]} for row in controls]
     today=datetime.now(timezone.utc).astimezone(SANTIAGO).date()
-    until=today+timedelta(days=7)
-    start=datetime.combine(today,time.min,tzinfo=SANTIAGO).astimezone(timezone.utc)
+    future=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.control_date>=today).order_by(CareControl.control_date,CareControl.id).limit(10)))
+    past=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.control_date<today).order_by(CareControl.control_date.desc(),CareControl.id).limit(10)))
+    context['controles_registrados']=[{'fecha':row.control_date.isoformat(),'notas':row.notes[:1200]} for row in future+past]
+    try:
+        day = requested_day(payload.text, today) if routine_question(payload.text) else today
+        if not 2000 <= day.year <= 2100:
+            raise ValueError('Fecha fuera del intervalo de agenda')
+    except ValueError:
+        raise AppError(422, 'INVALID_ASSISTANT_DATE', 'La fecha de la pregunta no es válida. Usa día/mes/año.') from None
+    until=day+timedelta(days=1 if routine_question(payload.text) else 7)
+    start=datetime.combine(day,time.min,tzinfo=SANTIAGO).astimezone(timezone.utc)
     end=datetime.combine(until,time.min,tzinfo=SANTIAGO).astimezone(timezone.utc)
-    activities=await db.scalars(select(RoutineActivity).where(RoutineActivity.patient_id==patient_id,RoutineActivity.scheduled_at>=start,RoutineActivity.scheduled_at<end).order_by(RoutineActivity.scheduled_at,RoutineActivity.id).limit(20))
+    role=next((m.role for m in getattr(patient, 'members', []) if m.user_id == user.id), getattr(user, 'profile_role', RoleType.FAMILY))
+    activities=[] if role == RoleType.DOCTOR else list(await db.scalars(select(RoutineActivity).where(RoutineActivity.patient_id==patient_id,RoutineActivity.scheduled_at>=start,RoutineActivity.scheduled_at<end).order_by(RoutineActivity.scheduled_at,RoutineActivity.id).limit(21)))
     routine=[]
-    for row in activities:
+    for row in activities[:20]:
         scheduled=row.scheduled_at if row.scheduled_at.tzinfo else row.scheduled_at.replace(tzinfo=timezone.utc)
         local=scheduled.astimezone(SANTIAGO)
         routine.append({'actividad':row.title,'fecha':local.date().isoformat(),'hora':local.strftime('%H:%M'),'notas':row.notes[:400],'estado':'marcada como realizada' if row.completed_at else 'pendiente'})
-    context['rutina_registrada']={'zona':'America/Santiago','desde':today.isoformat(),'hasta_antes_de':until.isoformat(),'actividades':routine}
-    answer=await generate_answer(context,payload.text)
-    return {'answer':answer,'sources':['Ficha básica del paciente','Condiciones registradas','Notas del perfil','Hasta 20 controles por fecha','Rutina de los próximos 7 días, hasta 20 actividades'],'model':settings.ai_model}
+    context['rutina_registrada']={'zona':'America/Santiago','referencia':today.isoformat(),'desde':day.isoformat(),'hasta_antes_de':until.isoformat(),'actividades':routine,'has_more':len(activities)>20,'restricted':role == RoleType.DOCTOR}
+    answer=records_answer(context,payload.text)
+    kind='records' if answer is not None else 'model'
+    if answer is None:
+        answer=await generate_answer(context,payload.text)
+    sources=['Ficha y notas del paciente','Hasta 10 controles futuros más próximos y 10 controles pasados más recientes']
+    if role != RoleType.DOCTOR:
+        sources.append(f'Rutina entre {day.isoformat()} y {until.isoformat()} (límite exclusivo), hasta 20 actividades')
+    return {'answer':answer,'sources':sources,'model':settings.ai_model,'answer_kind':kind,'reference_date':today.isoformat()}

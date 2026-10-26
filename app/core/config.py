@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
     app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"
+    push_enabled: bool = False
+    push_public_key: str = ''
+    push_private_key: SecretStr = SecretStr('')
+    push_subject: str = 'https://agecarevercelmvp.vercel.app'
 
     @field_validator("app_public_url")
     @classmethod

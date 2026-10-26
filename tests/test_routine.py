@@ -74,13 +74,14 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created.status_code,201,created.text)
         item=created.json();url=self.path+'/activities/'+item['activity_id']
         self.assertEqual(item['scheduled_at'].replace('+00:00','Z'),'2026-10-20T13:30:00Z')
-        for role in ('family','caregiver','doctor','elder'):
+        for role in ('family','caregiver','elder'):
             response=await self.client.get(self.path+'/activities?on=2026-10-20',headers=self.headers(role))
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['items'][0]['title'],'Paseo ficticio')
             self.assertEqual(response.headers['cache-control'],'private, no-store')
         payload={'title':'Paseo editado','notes':'Otra nota','activity_date':'2026-10-21','activity_time':'11:00','version':1}
-        edited=await self.client.patch(url,headers=self.headers('doctor'),json=payload)
+        self.assertEqual((await self.client.patch(url,headers=self.headers('doctor'),json=payload)).status_code,403)
+        edited=await self.client.patch(url,headers=self.headers('caregiver'),json=payload)
         self.assertEqual(edited.json()['version'],2)
         self.assertEqual((await self.client.patch(url,headers=self.headers('family'),json=payload)).status_code,409)
         self.assertEqual((await self.client.get(self.path+'/activities?on=2026-10-20',headers=self.headers('family'))).json()['items'],[])
@@ -156,7 +157,7 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
             db.add(RoutineActivity(patient_id=other.id,author_id=self.users['outsider'].id,client_id=uuid4(),title='Privada ajena',notes='',scheduled_at=datetime.combine(day,time(12),tzinfo=SANTIAGO)))
             await db.commit()
         with patch('app.features.assistant_router.get_settings',return_value=SimpleNamespace(ai_enabled=True,nvidia_api_key='synthetic-not-live',ai_model='test')),patch('app.features.assistant_router.generate_answer',new=AsyncMock(return_value='Resumen ficticio')) as provider:
-            response=await self.client.post(self.path+'/assistant/messages',headers=self.headers('family'),json={'text':'¿Cuál es la rutina registrada?'})
+            response=await self.client.post(self.path+'/assistant/messages',headers=self.headers('family'),json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(response.status_code,200,response.text)
             context=provider.await_args.args[0]['rutina_registrada']
             self.assertEqual(len(context['actividades']),1)

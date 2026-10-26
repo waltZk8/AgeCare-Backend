@@ -1,5 +1,7 @@
 # Estado y evidencia del backend
 
+**Actualización 26/10/2026:** la entrega de [correcciones de producto](correcciones-20261026.md) actualiza permisos, sesiones, invitaciones, archivos y avisos. El resto de esta página conserva el corte histórico del 17/10.
+
 Corte documental: 17 de octubre de 2026. Publicación registrada hasta el PR #9; la revisión documental no ejecuta nuevas pruebas funcionales ni certifica disponibilidad permanente de servicios externos.
 
 ## Incorporado en la línea publicada
