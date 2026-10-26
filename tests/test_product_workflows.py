@@ -198,10 +198,11 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         login=await self.client.post('/api/v1/auth/login',headers=origin,json={'email':'a@example.com','password':'Synthetic123!'})
         rejected=await self.client.post('/api/v1/auth/refresh',headers={'Origin':'https://other.example.org'},json={})
         self.assertEqual(rejected.status_code,403)
-        renewed=await self.client.post('/api/v1/auth/refresh',headers=origin,json={})
+        context={'expected_user_id':login.json()['user_id'],'expected_session_id':login.json()['session_id']}
+        renewed=await self.client.post('/api/v1/auth/refresh',headers=origin,json=context)
         self.assertEqual(renewed.status_code,200,renewed.text)
         headers={'Authorization':'Bearer '+renewed.json()['access_token']}
-        self.assertEqual((await self.client.post('/api/v1/auth/logout',headers=origin,json={})).status_code,204)
+        self.assertEqual((await self.client.post('/api/v1/auth/logout',headers={**origin,**headers},json=context)).status_code,204)
         self.assertEqual((await self.client.get('/api/v1/users/me',headers=headers)).status_code,401)
 
     def image(self):
@@ -274,3 +275,136 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(path,headers=self.headers('doctor'))).status_code,403)
         await self.client.put('/api/v1/marketplace/profile',headers=self.headers('caregiver'),json={**profile,'version':1,'published':False})
         self.assertEqual((await self.client.get(path,headers=self.headers('a'))).status_code,404)
+
+
+    async def test_cookie_refresh_refuses_another_tabs_expected_identity_without_consuming_cookie(self):
+        first=await self.client.post('/api/v1/auth/login',json={'email':'a@example.com','password':'Synthetic123!'})
+        second=await self.client.post('/api/v1/auth/login',json={'email':'b@example.com','password':'Synthetic123!'})
+        expected={'expected_user_id':first.json()['user_id'],'expected_session_id':first.json()['session_id']}
+        rejected=await self.client.post('/api/v1/auth/refresh',json=expected)
+        self.assertEqual(rejected.status_code,409,rejected.text)
+        self.assertEqual(rejected.json()['error']['code'],'SESSION_CHANGED')
+        valid=await self.client.post('/api/v1/auth/refresh',json={'expected_user_id':second.json()['user_id'],'expected_session_id':second.json()['session_id']})
+        self.assertEqual(valid.status_code,200,valid.text)
+        self.assertEqual(valid.json()['user_id'],second.json()['user_id'])
+
+    async def test_logout_uses_bearer_family_and_preserves_a_different_cookie_session(self):
+        first=await self.client.post('/api/v1/auth/login',json={'email':'a@example.com','password':'Synthetic123!'})
+        self.client.cookies.clear()
+        second=await self.client.post('/api/v1/auth/login',json={'email':'b@example.com','password':'Synthetic123!'})
+        closed=await self.client.post('/api/v1/auth/logout',headers={'Authorization':'Bearer '+first.json()['access_token']},json={})
+        self.assertEqual(closed.status_code,204,closed.text)
+        self.assertNotIn('set-cookie',closed.headers)
+        self.assertEqual((await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+first.json()['access_token']})).status_code,401)
+        self.assertEqual((await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+second.json()['access_token']})).status_code,200)
+        self.assertEqual((await self.client.get('/api/v1/auth/session')).json()['user_id'],second.json()['user_id'])
+
+    async def test_login_supersedes_previous_cookie_session_and_missing_context_cannot_refresh(self):
+        first=await self.client.post('/api/v1/auth/login',json={'email':'a@example.com','password':'Synthetic123!'})
+        second=await self.client.post('/api/v1/auth/login',json={'email':'b@example.com','password':'Synthetic123!'})
+        self.assertEqual((await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+first.json()['access_token']})).status_code,401)
+        rejected=await self.client.post('/api/v1/auth/refresh',json={})
+        self.assertEqual(rejected.status_code,409)
+        self.assertEqual(rejected.json()['error']['code'],'SESSION_CONTEXT_REQUIRED')
+        self.assertEqual((await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+second.json()['access_token']})).status_code,200)
+
+    async def test_owner_edit_conflict_archive_restore_and_invitation_expiry(self):
+        invitation=await self.client.post(self.path+'/invitations',headers=self.headers('a'),json={'email':'newcaregiver@example.com','role':'caregiver'})
+        self.assertEqual(invitation.status_code,201)
+        body={'version':1,'full_name':'Persona corregida','birth_date':'1951-02-03','notes':'Notas corregidas'}
+        for who in ('b','elder','caregiver','doctor'):
+            self.assertEqual((await self.client.patch(self.path,headers=self.headers(who),json=body)).status_code,403)
+        edited=await self.client.patch(self.path,headers=self.headers('a'),json=body)
+        self.assertEqual(edited.status_code,200,edited.text)
+        self.assertEqual((await self.client.patch(self.path,headers=self.headers('a'),json=body)).status_code,409)
+        self.assertEqual((await self.client.patch(self.path,headers=self.headers('a'),json={**body,'version':2,'birth_date':'2999-01-01'})).status_code,422)
+        self.assertEqual((await self.client.post(self.path+'/archive',headers=self.headers('a'),json={'version':2})).status_code,200)
+        for endpoint in ('','/messages','/members','/controls','/activities'):
+            self.assertEqual((await self.client.get(self.path+endpoint,headers=self.headers('a'))).status_code,404 if endpoint=='' else 403)
+        active=(await self.client.get('/api/v1/patients',headers=self.headers('a'))).json()['items'];self.assertEqual(active,[])
+        archived=(await self.client.get('/api/v1/patients?archived=true',headers=self.headers('a'))).json()['items'];self.assertEqual(archived[0]['version'],3)
+        self.assertEqual((await self.client.post(self.path+'/restore',headers=self.headers('b'),json={'version':3})).status_code,403)
+        self.assertEqual((await self.client.post(self.path+'/restore',headers=self.headers('a'),json={'version':3})).status_code,200)
+        expired=await self.client.post('/api/v1/invitations/accept',headers=self.headers('newcaregiver'),json={'token':invitation.json()['token']})
+        self.assertEqual(expired.status_code,400)
+        detail=(await self.client.get(self.path,headers=self.headers('a'))).json();self.assertEqual(detail['full_name'],'Persona corregida');self.assertEqual(detail['version'],4)
+
+    async def test_invitation_preview_confirms_person_account_role_and_rejects_wrong_context(self):
+        with patch('app.features.circle_router.send_invitation',AsyncMock(return_value='failed')):
+            issued=await self.client.post(self.path+'/invitations',headers=self.headers('a'),json={'email':'newcaregiver@example.com','role':'caregiver'})
+        token=issued.json()['token']
+        preview=await self.client.post('/api/v1/invitations/preview',headers=self.headers('newcaregiver'),json={'token':token})
+        self.assertEqual(preview.status_code,200,preview.text);self.assertEqual(preview.json()['patient_name'],'Persona a');self.assertEqual(preview.json()['account_email'],'newcaregiver@example.com')
+        bad=await self.client.post('/api/v1/invitations/preview',headers=self.headers('b'),json={'token':token});self.assertEqual(bad.status_code,400)
+        mismatch=await self.client.post('/api/v1/invitations/accept',headers=self.headers('newcaregiver'),json={'token':token,'expected_patient_id':str(self.patients['b'].id)})
+        self.assertEqual(mismatch.status_code,409)
+        log=await self.client.get(self.path+'/invitations',headers=self.headers('a'));self.assertEqual(log.status_code,200,log.text);self.assertEqual(log.json()['items'][0]['delivery_status'],'failed')
+        self.assertEqual((await self.client.get(self.path+'/invitations',headers=self.headers('caregiver'))).status_code,403)
+        good=await self.client.post('/api/v1/invitations/accept',headers=self.headers('newcaregiver'),json={'token':token,'expected_patient_id':str(self.patients['a'].id)})
+        self.assertEqual(good.status_code,200)
+        self.assertEqual((await self.client.post('/api/v1/invitations/preview',headers=self.headers('newcaregiver'),json={'token':token})).status_code,400)
+
+    async def test_chat_images_private_idempotent_and_not_visible_to_doctor(self):
+        output=io.BytesIO();Image.new('RGB',(24,24),'blue').save(output,format='PNG')
+        body={'kind':'image','media_type':'image/png','content_base64':base64.b64encode(output.getvalue()).decode(),'text':'Foto ficticia 🙂','client_id':str(uuid4())}
+        first=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json=body)
+        self.assertEqual(first.status_code,201,first.text);message=first.json()['message_id']
+        replay=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json=body);self.assertEqual(replay.json()['message_id'],message)
+        wrong=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'text':'Diferente'});self.assertEqual(wrong.status_code,409)
+        for who in ('a','caregiver','elder'):
+            read=await self.client.get(self.path+'/messages/attachments/'+message,headers=self.headers(who));self.assertEqual(read.status_code,200);self.assertEqual(read.json()['media_type'],'image/jpeg');self.assertIn('no-store',read.headers['cache-control'])
+        for who in ('b','doctor'):
+            self.assertEqual((await self.client.get(self.path+'/messages/attachments/'+message,headers=self.headers(who))).status_code,403)
+        history=(await self.client.get(self.path+'/messages',headers=self.headers('doctor'))).json();self.assertFalse(history['items'][0]['attachment']['can_view'])
+        invalid=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'client_id':str(uuid4()),'content_base64':base64.b64encode(b'not an image').decode()});self.assertEqual(invalid.status_code,422)
+        text={'text':'Hola 🙂','client_id':str(uuid4())}
+        first=await self.client.post(self.path+'/messages',headers=self.headers('a'),json=text);replay=await self.client.post(self.path+'/messages',headers=self.headers('a'),json=text);self.assertEqual(first.json()['message_id'],replay.json()['message_id'])
+
+    async def test_chat_audio_is_decoded_normalized_and_rejects_invalid_or_long(self):
+        import wave
+        output=io.BytesIO()
+        with wave.open(output,'wb') as wav:
+            wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(16000);wav.writeframes(b'\0\0'*16000)
+        body={'kind':'audio','media_type':'audio/wav','content_base64':base64.b64encode(output.getvalue()).decode(),'client_id':str(uuid4())}
+        result=await self.client.post(self.path+'/messages/attachments',headers=self.headers('elder'),json=body)
+        self.assertEqual(result.status_code,201,result.text);mid=result.json()['message_id']
+        audio=await self.client.get(self.path+'/messages/attachments/'+mid,headers=self.headers('doctor'));self.assertEqual(audio.status_code,200);self.assertEqual(audio.json()['media_type'],'audio/mpeg')
+        import av
+        with av.open(io.BytesIO(base64.b64decode(audio.json()['content_base64']))) as decoded:self.assertEqual(len(decoded.streams.audio),1)
+        broken=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'client_id':str(uuid4()),'content_base64':base64.b64encode(b'fake audio').decode()});self.assertEqual(broken.status_code,422)
+        long=io.BytesIO()
+        with wave.open(long,'wb') as wav:
+            wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(8000);wav.writeframes(b'\0\0'*8000*62)
+        bad=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'client_id':str(uuid4()),'content_base64':base64.b64encode(long.getvalue()).decode()});self.assertEqual(bad.status_code,422)
+        forbidden=await self.client.post(self.path+'/messages/attachments',headers=self.headers('doctor'),json=body);self.assertEqual(forbidden.status_code,403)
+
+    async def test_consultations_new_text_is_not_lost_two_families_reopen_and_retry(self):
+        from app.models.marketplace import CaregiverListing
+        async with self.sessions() as db:
+            db.add(CaregiverListing(user_id=self.users['caregiver'].id,display_name='Cuidadora QA',commune='Santiago',introduction='Perfil ficticio de prueba',services='Acompañamiento',availability='Mañanas',years_experience=2,published=True,version=1));await db.commit()
+        path='/api/v1/marketplace/inquiries';original={'caregiver_id':str(self.users['caregiver'].id),'text':'Primera consulta','client_id':str(uuid4())}
+        first=await self.client.post(path,headers=self.headers('a'),json=original);self.assertEqual(first.status_code,201);iid=first.json()['inquiry_id']
+        extra={**original,'text':'Segundo texto conservado','client_id':str(uuid4())}
+        for _ in range(2):
+            result=await self.client.post(path,headers=self.headers('a'),json=extra);self.assertEqual(result.status_code,200)
+        other=await self.client.post(path,headers=self.headers('b'),json={**original,'text':'Consulta privada B','client_id':str(uuid4())});self.assertEqual(other.status_code,201);self.assertNotEqual(other.json()['inquiry_id'],iid)
+        history=(await self.client.get(path+'/'+iid+'/messages',headers=self.headers('a'))).json();self.assertCountEqual([r['text'] for r in history['items']],['Primera consulta','Segundo texto conservado']);self.assertEqual(history['viewer_user_id'],str(self.users['a'].id))
+        self.assertEqual((await self.client.get(path+'/'+iid+'/messages',headers=self.headers('b'))).status_code,404)
+        closed=await self.client.patch(path+'/'+iid,headers=self.headers('a'),json={'status':'discarded','version':history['version']});self.assertEqual(closed.status_code,200)
+        _hits.clear()
+        self.assertEqual((await self.client.post(path,headers=self.headers('a'),json={**extra,'client_id':str(uuid4())})).status_code,409)
+        opened=await self.client.patch(path+'/'+iid,headers=self.headers('a'),json={'status':'pending','version':closed.json()['version']});self.assertEqual(opened.status_code,200)
+        final=await self.client.post(path+'/'+iid+'/messages',headers=self.headers('a'),json={'text':'Texto tras reabrir','client_id':str(uuid4())});self.assertEqual(final.status_code,200)
+
+    async def test_chat_quota_and_failed_upload_never_leave_orphan_messages(self):
+        from app.models.circle import CircleMessage,CircleAttachment
+        from sqlalchemy import func
+        output=io.BytesIO();Image.new('RGB',(8,8),'green').save(output,format='PNG')
+        body={'kind':'image','media_type':'image/png','content_base64':base64.b64encode(output.getvalue()).decode(),'client_id':str(uuid4())}
+        async with self.sessions() as db:
+            for _ in range(100):
+                msg=CircleMessage(patient_id=self.patients['a'].id,author_id=self.users['a'].id,author_role=RoleType.FAMILY,text='Fixture de cuota');db.add(msg);await db.flush();db.add(CircleAttachment(message_id=msg.id,patient_id=self.patients['a'].id,kind='image',media_type='image/jpeg',size_bytes=1,content=b'x'))
+            await db.commit()
+        quota=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json=body);self.assertEqual(quota.status_code,409);self.assertEqual(quota.json()['error']['code'],'CHAT_STORAGE_LIMIT')
+        oversized=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'content_base64':base64.b64encode(b'x'*(2*1024*1024+1)).decode()});self.assertEqual(oversized.status_code,413)
+        async with self.sessions() as db:self.assertEqual(await db.scalar(select(func.count()).select_from(CircleMessage)),100);self.assertEqual(await db.scalar(select(func.count()).select_from(CircleAttachment)),100)

@@ -124,7 +124,9 @@ class MarketplaceTests(unittest.IsolatedAsyncioTestCase):
         wrong = await self.request('POST',f'/inquiries/{iid}/messages','caregiver',json={**payload,'text':'Otro texto'})
         self.assertEqual(wrong.status_code,409)
         async with self.sessions() as db:
-            self.assertEqual(await db.scalar(select(func.count()).select_from(InquiryMessage)),2)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(InquiryMessage)),3)
+            texts=list(await db.scalars(select(InquiryMessage.text)))
+            self.assertEqual(texts.count('No duplicar'),1)
 
     async def test_stale_version_invalid_transition_and_discard(self):
         iid = await self.begin()

@@ -64,6 +64,7 @@ class RegisterResponse(BaseModel):
     """
 
     user_id: UUID
+    session_id: UUID | None = None
     email: EmailStr
     role: RoleType | None = None
     access_token: str

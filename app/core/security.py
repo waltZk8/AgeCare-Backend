@@ -74,9 +74,9 @@ class TokenPayloadError(Exception):
     """El token es inválido, expiró o no corresponde al tipo esperado."""
 
 
-def decode_payload(token: str, expected_type: TokenType) -> dict:
+def decode_payload(token: str, expected_type: TokenType, *, allow_expired: bool = False) -> dict:
     try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm], options={'require':['sub','exp','iat','type']})
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm], options={'require':['sub','exp','iat','type'],'verify_exp':not allow_expired})
         if payload.get('type') != expected_type.value:
             raise TokenPayloadError('Tipo de token inesperado')
         UUID(payload['sub'])

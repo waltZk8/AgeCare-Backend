@@ -109,4 +109,4 @@ async def verify(payload: ConfirmationRequest, db: AsyncSession = Depends(get_db
     user.email_verified = True
     record.used_at = now
     await db.commit()
-    return {"email_verified": True}
+    return {"email_verified": True,"user_id":user.id}

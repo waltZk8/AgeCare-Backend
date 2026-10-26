@@ -91,7 +91,9 @@ async def catalog(q: str = Query('', max_length=80), page: int = Query(1, ge=1),
     ids=[row.user_id for row in rows[:20]]
     assets=await db.execute(select(ProfessionalAsset.user_id,ProfessionalAsset.kind).where(ProfessionalAsset.user_id.in_(ids),ProfessionalAsset.share_with_families.is_(True))) if ids else []
     visible=set(assets.all()) if ids else set()
-    return {'items': [{**listing_dto(row),'has_avatar':(row.user_id,'avatar') in visible,'has_certificate':(row.user_id,'certificate') in visible,'verification_status':'not_verified'} for row in rows[:20]], 'has_more': len(rows)>20}
+    prior=list(await db.scalars(select(CareInquiry).where(CareInquiry.family_id==user.id,CareInquiry.caregiver_id.in_(ids)))) if ids else []
+    conversations={r.caregiver_id:inquiry_dto(r) for r in prior}
+    return {'items': [{**listing_dto(row),'has_avatar':(row.user_id,'avatar') in visible,'has_certificate':(row.user_id,'certificate') in visible,'verification_status':'not_verified','existing_inquiry':conversations.get(row.user_id)} for row in rows[:20]], 'has_more': len(rows)>20}
 
 
 class MessageInput(BaseModel):
@@ -106,7 +108,7 @@ class StartInput(MessageInput):
 
 class StateInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    status: Literal['accepted', 'discarded']
+    status: Literal['accepted', 'discarded', 'pending']
     version: int = Field(ge=1)
 
 
@@ -130,7 +132,16 @@ async def start(payload: StartInput, response: Response, background_tasks:Backgr
     await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     existing = await db.scalar(select(CareInquiry).where(CareInquiry.family_id == user.id, CareInquiry.caregiver_id == payload.caregiver_id))
     if existing:
-        return {**inquiry_dto(existing), 'existing': True}
+        old=await db.scalar(select(InquiryMessage).where(InquiryMessage.author_id==user.id,InquiryMessage.client_id==payload.client_id))
+        if old:
+            if old.inquiry_id!=existing.id or old.text!=payload.text:raise AppError(409,'MESSAGE_REUSED','Este envío corresponde a otro texto o conversación.')
+        else:
+            if existing.status in ('accepted','discarded'):raise AppError(409,'INQUIRY_CLOSED','La consulta está cerrada. Conserva tu texto y abre el historial para reabrirla.')
+            count=await db.scalar(select(func.count()).select_from(InquiryMessage).where(InquiryMessage.inquiry_id==existing.id))
+            if count>=300:raise AppError(409,'MESSAGE_LIMIT','Esta consulta alcanzó el límite de mensajes del piloto.')
+            db.add(InquiryMessage(inquiry_id=existing.id,author_id=user.id,client_id=payload.client_id,text=payload.text))
+            existing.version+=1;await db.commit();background_tasks.add_task(notify_user,existing.caregiver_id)
+        return {**inquiry_dto(existing),'existing':True,'message_saved':True}
     listing = await db.scalar(select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.user_id == payload.caregiver_id, CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER).with_for_update(of=CaregiverListing))
     if listing is None:
         raise not_found()
@@ -147,7 +158,7 @@ async def start(payload: StartInput, response: Response, background_tasks:Backgr
     await db.commit()
     response.status_code = 201
     background_tasks.add_task(notify_user,payload.caregiver_id)
-    return {**inquiry_dto(row), 'existing': False}
+    return {**inquiry_dto(row), 'existing':False,'message_saved':True}
 
 
 @router.get('/inquiries')
@@ -162,8 +173,8 @@ async def inbox(page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), 
 @router.get('/inquiries/{inquiry_id}/messages')
 async def history(inquiry_id: UUID, page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
     row = await participant(db, inquiry_id, user)
-    rows = list(await db.scalars(select(InquiryMessage).where(InquiryMessage.inquiry_id == row.id).order_by(InquiryMessage.created_at.desc(), InquiryMessage.id.desc()).offset((page-1)*30).limit(31)))
-    return {**inquiry_dto(row), 'can_accept': row.family_id == user.id and row.status == 'responded', 'items': [{'message_id': message.id, 'text': message.text, 'is_mine': message.author_id == user.id, 'created_at': message.created_at} for message in reversed(rows[:30])], 'has_more': len(rows)>30}
+    rows = list((await db.execute(select(InquiryMessage,User.full_name).join(User,User.id==InquiryMessage.author_id).where(InquiryMessage.inquiry_id==row.id).order_by(InquiryMessage.created_at.desc(),InquiryMessage.id.desc()).offset((page-1)*30).limit(31))).all())
+    return {**inquiry_dto(row),'viewer_user_id':user.id,'family_id':row.family_id,'caregiver_id':row.caregiver_id,'can_reopen':row.family_id==user.id and row.status in ('accepted','discarded'), 'can_accept': row.family_id == user.id and row.status == 'responded', 'items': [{'message_id': message.id, 'text': message.text, 'is_mine': message.author_id == user.id, 'created_at':message.created_at,'author_name':name} for message,name in reversed(rows[:30])], 'has_more': len(rows)>30}
 
 
 @router.post('/inquiries/{inquiry_id}/messages', dependencies=[Depends(simple_rate_limit(max_requests=30, window_seconds=60))])
@@ -198,7 +209,11 @@ async def change_state(inquiry_id: UUID, payload: StateInput, background_tasks:B
     row = await participant(db, inquiry_id, user, lock=True)
     if row.version != payload.version:
         raise AppError(409, 'INQUIRY_CHANGED', 'Hay cambios nuevos. Actualiza la conversación antes de cerrarla.')
-    if row.status in ('accepted', 'discarded') or (payload.status == 'accepted' and (row.family_id != user.id or row.status != 'responded')):
+    if payload.status=='pending':
+        if row.family_id!=user.id or row.status not in ('accepted','discarded'):raise AppError(409,'INVALID_TRANSITION','Solo la familia puede reabrir una consulta cerrada.')
+        available=await db.scalar(select(CaregiverListing.user_id).where(CaregiverListing.user_id==row.caregiver_id,CaregiverListing.published.is_(True)))
+        if available is None:raise AppError(409,'CAREGIVER_UNAVAILABLE','Este perfil no está publicado. Conservas el historial, pero no admite nuevas consultas.')
+    elif row.status in ('accepted', 'discarded') or (payload.status == 'accepted' and (row.family_id != user.id or row.status != 'responded')):
         raise AppError(409, 'INVALID_TRANSITION', 'Ese cambio de estado no está disponible para esta consulta.')
     row.status = payload.status
     row.version += 1

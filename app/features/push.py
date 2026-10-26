@@ -22,6 +22,7 @@ from app.core.capabilities import capabilities
 from app.models.product import PushSubscription, RefreshSession
 from app.models.patient_member import PatientMember
 from app.models.user import User
+from app.models.patient import Patient
 
 router=APIRouter(prefix='/notifications/push',tags=['push'])
 logger=logging.getLogger('agecare.push')
@@ -146,7 +147,7 @@ async def notify_members(patient_id,exclude_user_id,capability):
         return
     try:
         async with AsyncSessionLocal() as db:
-            rows=await db.scalars(select(PatientMember).where(PatientMember.patient_id==patient_id,PatientMember.user_id!=exclude_user_id).limit(100))
+            rows=await db.scalars(select(PatientMember).join(Patient,Patient.id==PatientMember.patient_id).where(Patient.archived_at.is_(None),PatientMember.patient_id==patient_id,PatientMember.user_id!=exclude_user_id).limit(100))
             ids=[r.user_id for r in rows if capability in capabilities(r)]
         for user_id in ids:
             await notify_user(user_id)

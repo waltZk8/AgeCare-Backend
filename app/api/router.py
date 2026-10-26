@@ -39,3 +39,6 @@ from app.features.notifications import router as notifications_router
 from app.features.push import router as push_router
 api_v1_router.include_router(notifications_router)
 api_v1_router.include_router(push_router)
+
+from app.features.chat_attachments import router as chat_attachments_router
+api_v1_router.include_router(chat_attachments_router)

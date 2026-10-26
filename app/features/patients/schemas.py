@@ -8,7 +8,7 @@ Especificación de Endpoints Backend v1.
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.enums import SexType
 
@@ -18,10 +18,17 @@ class PatientCreateRequest(BaseModel):
 
     full_name: str = Field(min_length=2, max_length=120)
     birth_date: date
+
+    @field_validator('birth_date')
+    @classmethod
+    def valid_birth_date(cls,value):
+        if value>date.today() or value.year<1850:raise ValueError('Revisa la fecha de nacimiento; no puede ser futura ni anterior a 1850.')
+        return value
+
     sex: SexType | None = None
     photo_url: str | None = Field(default=None, max_length=2048)
     conditions: list[str] = Field(default_factory=list)
-    notes: str | None = None
+    notes: str | None = Field(default=None,max_length=1200)
 
 
 class PatientCreateResponse(BaseModel):
@@ -68,3 +75,18 @@ class PatientDetailResponse(BaseModel):
     conditions: list[str]
     notes: str | None
     wearable: WearableStatusOut | None = None
+    version:int=1
+    owner_name:str|None=None
+
+
+class PatientEditRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
+    version:int=Field(ge=1)
+    full_name:str=Field(min_length=2,max_length=120)
+    birth_date:date
+    notes:str=Field(default='',max_length=1200)
+    _birth=field_validator('birth_date')(PatientCreateRequest.valid_birth_date.__func__)
+
+class PatientVersionRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    version:int=Field(ge=1)
