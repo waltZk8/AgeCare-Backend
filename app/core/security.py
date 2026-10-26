@@ -8,17 +8,13 @@ Utilidades de seguridad.
     * access_token  -> vigencia 30 min, incluye user_id.
     * refresh_token -> vigencia 30 días.
 
-Nota de alcance (MVP): en la especificación completa el refresh_token es
-rotatorio y se persiste en la tabla `refresh_tokens` para poder revocarlo
-del lado del servidor (POST /auth/refresh, POST /auth/logout). Esa tabla
-no forma parte de este primer hito (que pidió explícitamente solo Usuarios,
-Pacientes y Membresías), así que aquí el refresh_token es un JWT autocontenido
-sin persistencia ni revocación todavía. Queda documentado como pendiente en
-el README para el próximo sprint (AGE-104 del Plan de Desarrollo).
+Las sesiones nuevas vinculan los JWT a `refresh_sessions`: rotación de uso único,
+revocación por familia y cierre de sesión en el servidor. El navegador recibe
+el refresh mediante cookie HttpOnly; el token de acceso permanece en memoria.
 """
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 from passlib.context import CryptContext
@@ -48,31 +44,47 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return _pwd_context.verify(plain_password, password_hash)
 
 
-def _create_token(user_id: UUID, token_type: TokenType, expires_delta: timedelta) -> str:
+def _create_token(user_id: UUID, token_type: TokenType, expires_delta: timedelta, *, session_id: UUID | None = None, token_id: UUID | None = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "type": token_type.value,
         "iat": now,
         "exp": now + expires_delta,
+        'jti': str(token_id or uuid4()),
     }
+    if session_id is not None:
+        payload['sid'] = str(session_id)
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def create_access_token(user_id: UUID) -> str:
+def create_access_token(user_id: UUID, session_id: UUID | None = None) -> str:
     return _create_token(
-        user_id, TokenType.ACCESS, timedelta(minutes=settings.access_token_expire_minutes)
+        user_id, TokenType.ACCESS, timedelta(minutes=settings.access_token_expire_minutes), session_id=session_id
     )
 
 
-def create_refresh_token(user_id: UUID) -> str:
+def create_refresh_token(user_id: UUID, session_id: UUID | None = None, token_id: UUID | None = None, expires_at: datetime | None = None) -> str:
     return _create_token(
-        user_id, TokenType.REFRESH, timedelta(days=settings.refresh_token_expire_days)
+        user_id, TokenType.REFRESH, (expires_at-datetime.now(timezone.utc)) if expires_at else timedelta(days=settings.refresh_token_expire_days), session_id=session_id, token_id=token_id
     )
 
 
 class TokenPayloadError(Exception):
     """El token es inválido, expiró o no corresponde al tipo esperado."""
+
+
+def decode_payload(token: str, expected_type: TokenType) -> dict:
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm], options={'require':['sub','exp','iat','type']})
+        if payload.get('type') != expected_type.value:
+            raise TokenPayloadError('Tipo de token inesperado')
+        UUID(payload['sub'])
+        if 'sid' in payload:
+            UUID(payload['sid'])
+        return payload
+    except (jwt.PyJWTError, ValueError, TypeError, KeyError) as exc:
+        raise TokenPayloadError('Token inválido') from exc
 
 
 def decode_token(token: str, expected_type: TokenType) -> UUID:

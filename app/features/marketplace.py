@@ -1,7 +1,9 @@
 """Marketplace autenticado, sin concesión de membresías clínicas."""
+from app.features.push import notify_members, notify_user
+
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Response, BackgroundTasks
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +14,7 @@ from app.core.rate_limit import simple_rate_limit
 from app.models.enums import RoleType
 from app.models.user import User
 from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage
+from app.models.product import ProfessionalAsset
 
 
 async def market_user(response: Response, user: User = Depends(get_current_user)):
@@ -85,7 +88,10 @@ async def catalog(q: str = Query('', max_length=80), page: int = Query(1, ge=1),
     if q.strip():
         query = query.where(or_(func.lower(CaregiverListing.commune).contains(q.strip().lower(), autoescape=True), func.lower(CaregiverListing.services).contains(q.strip().lower(), autoescape=True)))
     rows = list(await db.scalars(query.order_by(CaregiverListing.display_name, CaregiverListing.user_id).offset((page-1)*20).limit(21)))
-    return {'items': [listing_dto(row) for row in rows[:20]], 'has_more': len(rows)>20}
+    ids=[row.user_id for row in rows[:20]]
+    assets=await db.execute(select(ProfessionalAsset.user_id,ProfessionalAsset.kind).where(ProfessionalAsset.user_id.in_(ids),ProfessionalAsset.share_with_families.is_(True))) if ids else []
+    visible=set(assets.all()) if ids else set()
+    return {'items': [{**listing_dto(row),'has_avatar':(row.user_id,'avatar') in visible,'has_certificate':(row.user_id,'certificate') in visible,'verification_status':'not_verified'} for row in rows[:20]], 'has_more': len(rows)>20}
 
 
 class MessageInput(BaseModel):
@@ -117,7 +123,7 @@ async def participant(db, inquiry_id, user, lock=False):
 
 
 @router.post('/inquiries', dependencies=[Depends(simple_rate_limit(max_requests=5, window_seconds=60))])
-async def start(payload: StartInput, response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+async def start(payload: StartInput, response: Response, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
     if user.profile_role != RoleType.FAMILY:
         raise forbidden()
     confirmed(user)
@@ -140,6 +146,7 @@ async def start(payload: StartInput, response: Response, db: AsyncSession = Depe
     db.add(InquiryMessage(inquiry_id=row.id, author_id=user.id, client_id=payload.client_id, text=payload.text))
     await db.commit()
     response.status_code = 201
+    background_tasks.add_task(notify_user,payload.caregiver_id)
     return {**inquiry_dto(row), 'existing': False}
 
 
@@ -160,7 +167,7 @@ async def history(inquiry_id: UUID, page: int = Query(1, ge=1), db: AsyncSession
 
 
 @router.post('/inquiries/{inquiry_id}/messages', dependencies=[Depends(simple_rate_limit(max_requests=30, window_seconds=60))])
-async def send(inquiry_id: UUID, payload: MessageInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+async def send(inquiry_id: UUID, payload: MessageInput, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
     confirmed(user)
     # Serializa también la clave de reintento por autor, incluso entre consultas.
     await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
@@ -181,11 +188,12 @@ async def send(inquiry_id: UUID, payload: MessageInput, db: AsyncSession = Depen
         row.status = 'responded'
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id)
     return {'message_id': message.id}
 
 
 @router.patch('/inquiries/{inquiry_id}')
-async def change_state(inquiry_id: UUID, payload: StateInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+async def change_state(inquiry_id: UUID, payload: StateInput, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
     confirmed(user)
     row = await participant(db, inquiry_id, user, lock=True)
     if row.version != payload.version:
@@ -195,4 +203,5 @@ async def change_state(inquiry_id: UUID, payload: StateInput, db: AsyncSession =
     row.status = payload.status
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id)
     return inquiry_dto(row)

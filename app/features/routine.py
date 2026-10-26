@@ -1,10 +1,12 @@
 """Rutina compartida con autorización por membresía y horarios de Santiago."""
+from app.features.push import notify_members, notify_user
+
 from datetime import date, time, datetime, timedelta, timezone
 from importlib.resources import files
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Response, BackgroundTasks
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +15,7 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
+from app.core.capabilities import require_capability, capabilities
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.routine import RoutineActivity
@@ -22,7 +25,7 @@ with files('tzdata.zoneinfo').joinpath('America', 'Santiago').open('rb') as zone
     SANTIAGO = ZoneInfo.from_file(zone_file, key='America/Santiago')
 UTC = timezone.utc
 router = APIRouter(prefix='/patients/{patient_id}/activities', tags=['routine'])
-EDITORS = (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.DOCTOR)
+EDITORS = (RoleType.FAMILY, RoleType.CAREGIVER)
 
 
 def local_instant(day, clock):
@@ -79,12 +82,13 @@ def dto(row, membership, user):
             'status':'done' if row.completed_at else 'pending', 'version':row.version,
             'completed_at':utc(row.completed_at) if row.completed_at else None,
             'can_edit':membership.role in EDITORS,
-            'can_change_status':membership.role in EDITORS or not row.completed_at or row.completed_by == user.id}
+            'can_change_status':'routine.status' in capabilities(membership) and (membership.role in EDITORS or not row.completed_at or row.completed_by == user.id)}
 
 
 @router.get('')
 async def activities(patient_id: UUID, response: Response, on: date | None = Query(None,ge=date(2000,1,1),le=date(2100,12,31)), page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
+    require_capability(membership, 'routine.read')
     day = on or datetime.now(UTC).astimezone(SANTIAGO).date()
     start = datetime.combine(day,time.min,tzinfo=SANTIAGO).astimezone(UTC)
     end = datetime.combine(day+timedelta(days=1),time.min,tzinfo=SANTIAGO).astimezone(UTC)
@@ -95,7 +99,7 @@ async def activities(patient_id: UUID, response: Response, on: date | None = Que
 
 
 @router.post('',status_code=201,dependencies=[Depends(simple_rate_limit(max_requests=15, window_seconds=60))])
-async def create(patient_id: UUID, payload: ActivityCreate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def create(patient_id: UUID, payload: ActivityCreate, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db,patient_id,user)
     if membership.role not in EDITORS:
         raise forbidden()
@@ -112,6 +116,7 @@ async def create(patient_id: UUID, payload: ActivityCreate, db: AsyncSession = D
     row = RoutineActivity(patient_id=patient_id,author_id=user.id,client_id=payload.client_id,title=payload.title,notes=payload.notes,scheduled_at=scheduled)
     db.add(row)
     await db.commit()
+    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
     return dto(row,membership,user)
 
 
@@ -125,7 +130,7 @@ async def locked(db,patient_id,activity_id,version):
 
 
 @router.patch('/{activity_id}')
-async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db,patient_id,user)
     if membership.role not in EDITORS:
         raise forbidden()
@@ -135,12 +140,14 @@ async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, db: A
     row.title,row.notes,row.scheduled_at = payload.title,payload.notes,local_instant(payload.activity_date,payload.activity_time)
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
     return dto(row,membership,user)
 
 
 @router.patch('/{activity_id}/status')
-async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivityStatus, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivityStatus, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db,patient_id,user)
+    require_capability(membership, 'routine.status')
     row = await locked(db,patient_id,activity_id,payload.version)
     if membership.role not in EDITORS and row.completed_at and row.completed_by != user.id:
         raise forbidden()
@@ -150,6 +157,7 @@ async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivitySt
     row.completed_by = user.id if payload.status == 'done' else None
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
     return dto(row,membership,user)
 
 

@@ -33,3 +33,9 @@ from app.features.marketplace import router as marketplace_router
 api_v1_router.include_router(marketplace_router)
 from app.features.routine import router as routine_router
 api_v1_router.include_router(routine_router)
+from app.features.professional_assets import router as professional_assets_router
+api_v1_router.include_router(professional_assets_router)
+from app.features.notifications import router as notifications_router
+from app.features.push import router as push_router
+api_v1_router.include_router(notifications_router)
+api_v1_router.include_router(push_router)

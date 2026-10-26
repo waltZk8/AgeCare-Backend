@@ -44,17 +44,17 @@ class ConnectedTests(unittest.TestCase):
     def test_unauthorized_patient_never_calls_ai_provider(self):
         self.authorize()
         with patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(side_effect=forbidden())),patch('app.features.assistant_router.generate_answer',new=AsyncMock()) as provider:
-            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Resume la ficha'})
+            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(r.status_code,403);provider.assert_not_awaited()
     def test_ai_is_disabled_until_configured(self):
         self.authorize()
         with patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(return_value=self.patient)):
-            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Resume la ficha'})
+            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(r.status_code,503);self.assertEqual(r.json()['error']['code'],'AI_NOT_CONFIGURED')
     def test_ai_context_omits_direct_identifiers_and_returns_sources(self):
         self.authorize();settings=SimpleNamespace(ai_enabled=True,nvidia_api_key='test-only',ai_model='test-model')
         with patch('app.features.assistant_router.get_settings',return_value=settings),patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(return_value=self.patient)),patch('app.features.assistant_router.generate_answer',new=AsyncMock(return_value='Resumen basado en la ficha.')) as provider:
-            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Resume la ficha'})
+            r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(r.status_code,200);self.assertTrue(r.json()['sources'])
             context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil','controles_registrados','rutina_registrada'})
             self.assertNotIn(self.patient.full_name,str(context));self.assertNotIn(self.user.email,str(context))

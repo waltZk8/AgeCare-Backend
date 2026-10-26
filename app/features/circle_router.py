@@ -2,9 +2,9 @@
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, BackgroundTasks
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
@@ -16,6 +16,11 @@ from app.models.circle import CircleInvitation, CircleMessage
 from app.models.enums import RoleType
 from app.models.patient_member import PatientMember
 from app.models.user import User
+from app.models.patient import Patient
+from app.core.capabilities import require_capability, capabilities
+from app.core.config import get_settings
+from app.features.invitation_delivery import send_invitation
+from app.features.push import notify_members, notify_user
 
 router = APIRouter(tags=["circle"])
 
@@ -49,24 +54,51 @@ async def members(patient_id: UUID, db: AsyncSession = Depends(get_db), user: Us
     return {"items": [{"full_name":name,"role":role.value,"is_owner":owner} for name,role,owner in rows.all()]}
 
 @router.post("/patients/{patient_id}/invitations", status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=5, window_seconds=60))])
-async def invite(patient_id: UUID, payload: InvitationRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    await member(db, patient_id, user, owner=True)
+async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    require_capability(await member(db, patient_id, user, owner=True), 'circle.invite')
     require_confirmed(user)
     if payload.email.casefold() == user.email.casefold():
         raise AppError(400, "SELF_INVITATION", "Ya perteneces a este círculo.")
+    await db.scalar(select(Patient.id).where(Patient.id==patient_id).with_for_update())
+    existing_user = await db.scalar(select(User).where(func.lower(User.email) == payload.email.casefold()))
+    if existing_user:
+        if existing_user.profile_role != payload.role:
+            raise AppError(409, 'INVITATION_PROFILE_MISMATCH', 'El perfil de esa cuenta no coincide con el rol elegido. Revisa el correo y el rol de la invitación.')
+        existing_member = await db.scalar(select(PatientMember.id).where(PatientMember.patient_id == patient_id, PatientMember.user_id == existing_user.id))
+        if existing_member:
+            raise AppError(409, 'ALREADY_MEMBER', 'Esta cuenta ya forma parte del círculo.')
     token = secrets.token_urlsafe(32)
     expiry = datetime.now(timezone.utc) + timedelta(days=7)
+    await db.execute(update(CircleInvitation).where(CircleInvitation.patient_id==patient_id,func.lower(CircleInvitation.email)==payload.email.casefold(),CircleInvitation.accepted_at.is_(None)).values(expires_at=datetime.now(timezone.utc)))
     db.add(CircleInvitation(patient_id=patient_id,created_by=user.id,email=payload.email,role=payload.role,token_hash=token_digest(token),expires_at=expiry))
     await db.commit()
-    return {"token":token,"expires_at":expiry,"role":payload.role.value}
+    patient = await db.get(Patient, patient_id)
+    url = str(get_settings().app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
+    delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, url)
+    if existing_user:
+        background_tasks.add_task(notify_user,existing_user.id)
+    return {"token":token,"expires_at":expiry,"role":payload.role.value,'invitation_url':url,'delivery_status':delivery}
 
 @router.post("/invitations/accept", dependencies=[Depends(simple_rate_limit(max_requests=10, window_seconds=60))])
 async def accept(payload: AcceptRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     require_confirmed(user)
     now = datetime.now(timezone.utc)
+    candidate=await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash==token_digest(payload.token)))
+    if candidate is None or candidate.email.casefold()!=user.email.casefold():
+        raise AppError(400, 'INVALID_INVITATION', 'La invitación no es válida para esta cuenta o ya venció.')
+    await db.scalar(select(Patient.id).where(Patient.id==candidate.patient_id).with_for_update())
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     invitation = await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash == token_digest(payload.token),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at > now).with_for_update())
     if invitation is None or invitation.email.casefold() != user.email.casefold():
         raise AppError(400, "INVALID_INVITATION", "La invitación no es válida para esta cuenta o ya venció.")
+    if invitation.role != user.profile_role:
+        raise AppError(409, 'INVITATION_PROFILE_MISMATCH', 'Esta invitación corresponde a otro perfil. Inicia sesión con la cuenta y el perfil que fueron invitados.')
+    if invitation.role == RoleType.ELDER:
+        await db.scalar(select(Patient.id).where(Patient.id == invitation.patient_id).with_for_update())
+        linked = await db.scalar(select(PatientMember.id).where(PatientMember.user_id == user.id, PatientMember.role == RoleType.ELDER, PatientMember.patient_id != invitation.patient_id))
+        occupied = await db.scalar(select(PatientMember.id).where(PatientMember.patient_id == invitation.patient_id, PatientMember.role == RoleType.ELDER, PatientMember.user_id != user.id))
+        if linked or occupied:
+            raise AppError(409, 'ELDER_ALREADY_LINKED', 'La cuenta o la ficha ya tiene una vinculación de adulto mayor. El familiar responsable debe revisar la identidad antes de continuar.')
     existing = await db.scalar(select(PatientMember).where(PatientMember.patient_id == invitation.patient_id,PatientMember.user_id == user.id))
     if existing:
         raise AppError(409, "ALREADY_MEMBER", "Ya perteneces a este círculo. Tu rol actual se conserva.")
@@ -81,15 +113,17 @@ async def accept(payload: AcceptRequest, db: AsyncSession = Depends(get_db), use
 
 @router.get("/patients/{patient_id}/messages")
 async def messages(patient_id: UUID, page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    await member(db, patient_id, user)
+    membership = await member(db, patient_id, user)
     rows = await db.execute(select(CircleMessage,User.full_name).join(User,User.id == CircleMessage.author_id).where(CircleMessage.patient_id == patient_id).order_by(CircleMessage.created_at.desc(),CircleMessage.id.desc()).offset((page-1)*page_size).limit(page_size))
-    return {"items":[{"message_id":message.id,"author":name,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id} for message,name in reversed(rows.all())],"page":page}
+    return {"items":[{"message_id":message.id,"author":name,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id} for message,name in reversed(rows.all())],"page":page,'can_send':'chat.write' in capabilities(membership)}
 
 @router.post("/patients/{patient_id}/messages",status_code=201,dependencies=[Depends(simple_rate_limit(max_requests=30,window_seconds=60))])
-async def send(patient_id: UUID,payload: MessageRequest,db: AsyncSession = Depends(get_db),user: User = Depends(get_current_user)):
+async def send(patient_id: UUID,payload: MessageRequest,background_tasks:BackgroundTasks,db: AsyncSession = Depends(get_db),user: User = Depends(get_current_user)):
     membership = await member(db,patient_id,user)
+    require_capability(membership, 'chat.write')
     message = CircleMessage(patient_id=patient_id,author_id=user.id,author_role=membership.role,text=payload.text)
     db.add(message)
     await db.commit()
     await db.refresh(message)
+    background_tasks.add_task(notify_members,patient_id,user.id,'chat.read')
     return {"message_id":message.id,"created_at":message.created_at}
