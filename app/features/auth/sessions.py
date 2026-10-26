@@ -56,7 +56,33 @@ async def issue(db, user_id, origin=None, family_id=None, expires_at=None):
     return create_access_token(user_id, family_id), token
 
 
-async def refresh(db, token, request, explicit=False):
+def session_metadata(access):
+    claims=decode_payload(access,TokenType.ACCESS)
+    return {'user_id':claims['sub'],'session_id':claims['sid']}
+
+
+def require_context(row,user_id,session_id):
+    if user_id is None or session_id is None:
+        raise AppError(409,'SESSION_CONTEXT_REQUIRED','Actualiza AgeCare e inicia sesión para continuar.')
+    if str(row.user_id)!=str(user_id) or str(row.family_id)!=str(session_id):
+        raise AppError(409,'SESSION_CHANGED','La cuenta cambió en otra pestaña. Inicia sesión para continuar; no se envió la operación con otra identidad.')
+
+
+async def inspect_session(db,token,request):
+    if not token:raise unauthorized()
+    try:
+        claims=decode_payload(token,TokenType.REFRESH)
+        row=await db.get(RefreshSession,UUID(claims['jti']))
+    except (TokenPayloadError,KeyError,ValueError):raise unauthorized() from None
+    if row is None or not hmac.compare_digest(row.token_hash,hashlib.sha256(token.encode()).hexdigest()) or row.revoked_at or row.used_at or utc(row.expires_at)<=datetime.now(timezone.utc):
+        raise unauthorized()
+    origin=request_origin(request)
+    if request.headers.get('sec-fetch-site')=='cross-site' or (origin and row.origin!=origin):
+        raise AppError(403,'SESSION_ORIGIN_MISMATCH','Abre AgeCare desde el sitio donde iniciaste sesión.')
+    return {'user_id':str(row.user_id),'session_id':str(row.family_id)}
+
+
+async def refresh(db,token,request,explicit=False,expected_user_id=None,expected_session_id=None):
     try:
         payload = decode_payload(token, TokenType.REFRESH)
         token_id = UUID(payload['jti'])
@@ -72,6 +98,7 @@ async def refresh(db, token, request, explicit=False):
         origin = request_origin(request)
         if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin != row.origin):
             raise AppError(403, 'SESSION_ORIGIN_MISMATCH', 'Renueva la sesión desde el mismo sitio donde iniciaste sesión.')
+        require_context(row,expected_user_id,expected_session_id)
     if row.used_at is not None:
         await db.execute(delete(PushSubscription).where(PushSubscription.family_id==family))
         await db.execute(update(RefreshSession).where(RefreshSession.family_id==family).values(revoked_at=now))
@@ -104,3 +131,34 @@ async def revoke(db, token, request, explicit=False):
     await db.execute(update(RefreshSession).where(RefreshSession.family_id==row.family_id).values(revoked_at=datetime.now(timezone.utc)))
     await db.execute(delete(PushSubscription).where(PushSubscription.family_id==row.family_id))
     await db.commit()
+
+
+async def revoke_access(db,access,request):
+    """La firma identifica qué sesión cerrar aunque el acceso haya vencido."""
+    try:
+        claims=decode_payload(access,TokenType.ACCESS,allow_expired=True)
+        user_id,family=UUID(claims['sub']),UUID(claims['sid'])
+    except (TokenPayloadError,KeyError,ValueError):raise unauthorized() from None
+    await db.scalar(select(User.id).where(User.id==user_id).with_for_update())
+    row=await db.scalar(select(RefreshSession).where(RefreshSession.user_id==user_id,RefreshSession.family_id==family).limit(1))
+    if row is not None:
+        origin=request_origin(request)
+        if request.headers.get('sec-fetch-site')=='cross-site' or (origin and row.origin!=origin):
+            raise AppError(403,'SESSION_ORIGIN_MISMATCH','Cierra la sesión desde el mismo sitio.')
+        await db.execute(update(RefreshSession).where(RefreshSession.family_id==family,RefreshSession.user_id==user_id).values(revoked_at=datetime.now(timezone.utc)))
+        await db.execute(delete(PushSubscription).where(PushSubscription.family_id==family,PushSubscription.user_id==user_id))
+        await db.commit()
+    return family
+
+
+def cookie_family(token):
+    try:return UUID(decode_payload(token,TokenType.REFRESH)['sid']) if token else None
+    except (TokenPayloadError,KeyError,ValueError):return None
+
+
+async def supersede_previous(db,request):
+    token=request.cookies.get(COOKIE)
+    if token:
+        try:await revoke(db,token,request)
+        except AppError as error:
+            if error.code!='SESSION_ORIGIN_MISMATCH':raise

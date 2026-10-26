@@ -24,7 +24,7 @@ router=APIRouter(prefix='/notifications',tags=['notifications'])
 async def feed(db,user):
     now=datetime.now(timezone.utc)
     since=now-timedelta(days=14)
-    memberships=(await db.execute(select(PatientMember,Patient).join(Patient,Patient.id==PatientMember.patient_id).where(PatientMember.user_id==user.id).limit(100))).all()
+    memberships=(await db.execute(select(PatientMember,Patient).join(Patient,Patient.id==PatientMember.patient_id).where(PatientMember.user_id==user.id,Patient.archived_at.is_(None)).limit(100))).all()
     contexts={patient.id:{'patient_id':str(patient.id),'full_name':patient.full_name,'role':m.role.value,'is_owner':m.is_owner,'capabilities':capabilities(m)} for m,patient in memberships}
     items=[]
     def add(key,title,view,created,patient_id=None):
@@ -44,7 +44,7 @@ async def feed(db,user):
     if user.profile_role in (RoleType.FAMILY,RoleType.CAREGIVER):
         messages=await db.scalars(select(InquiryMessage).join(CareInquiry,CareInquiry.id==InquiryMessage.inquiry_id).where(or_(CareInquiry.family_id==user.id,CareInquiry.caregiver_id==user.id),InquiryMessage.author_id!=user.id,InquiryMessage.created_at>=since).order_by(InquiryMessage.created_at.desc()).limit(20))
         for row in messages:add('inquiry:'+str(row.id),'Nueva respuesta en tus consultas','marketplace',row.created_at)
-    invitations=await db.scalars(select(CircleInvitation).where(func.lower(CircleInvitation.email)==user.email.casefold(),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at>now).limit(10))
+    invitations=await db.scalars(select(CircleInvitation).join(Patient,Patient.id==CircleInvitation.patient_id).where(Patient.archived_at.is_(None),func.lower(CircleInvitation.email)==user.email.casefold(),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at>now).limit(10))
     for row in invitations:add('invitation:'+str(row.id),'Tienes una invitación: abre el enlace recibido','account',row.expires_at-timedelta(days=7))
     items.sort(key=lambda item:(item['created_at'],item['key']),reverse=True)
     items=items[:100]

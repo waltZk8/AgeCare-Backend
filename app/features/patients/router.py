@@ -1,23 +1,13 @@
-"""
-Router del feature `patients`.
-
-Corresponde a `lib/features/patients/` del frontend. Implementa lo que pide
-este primer hito (crear paciente) más un extra necesario para que la
-pantalla `create_patient_screen.dart` complete su flujo real:
-
-    PatientsRepositoryHttp.createPatient()
-        -> POST /patients                  (pedido explícitamente)
-        -> GET  /patients/{patient_id}      (la pantalla lo llama enseguida
-                                              para refrescar el objeto Patient
-                                              completo; sin él, crear un
-                                              paciente desde la app fallaría
-                                              justo después de un 201 exitoso)
-
-El resto de endpoints de pacientes (listar, actualizar, invitaciones,
-wearable) pertenece al Sprint 2 completo (AGE-201 a AGE-211 del Plan de
-Desarrollo) y queda fuera de este hito.
-"""
+"""Fichas del círculo: alta, lectura autorizada y administración recuperable por su responsable."""
 from uuid import UUID
+from datetime import datetime,timezone
+from sqlalchemy import select,update
+from app.models.circle import CircleInvitation
+from app.models.patient import Patient
+from app.models.patient_member import PatientMember
+from app.models.enums import RoleType
+from app.core.exceptions import AppError,forbidden,not_found
+from app.features.patients.schemas import PatientEditRequest,PatientVersionRequest
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,9 +38,7 @@ async def create_patient_endpoint(
 ) -> PatientCreateResponse:
     """
     Crea el paciente y registra a `current_user` como familiar administrador
-    (owner) en `patient_members`. Requiere estar autenticado (cualquier
-    usuario registrado puede crear un paciente y así iniciar un círculo de
-    cuidado nuevo).
+    (owner) en `patient_members`. Requiere una cuenta Familia autenticada. Los otros perfiles se incorporan mediante invitación.
     """
     patient = await create_patient(db, payload, owner=current_user)
     return PatientCreateResponse(
@@ -77,6 +65,7 @@ async def get_patient_endpoint(
     (Sprint 3), no de este hito.
     """
     patient = await get_patient_for_member(db, patient_id, current_user)
+    owner_name=await db.scalar(select(User.full_name).join(PatientMember,PatientMember.user_id==User.id).where(PatientMember.patient_id==patient.id,PatientMember.is_owner.is_(True)).limit(1))
     return PatientDetailResponse(
         patient_id=patient.id,
         full_name=patient.full_name,
@@ -85,5 +74,37 @@ async def get_patient_endpoint(
         photo_url=patient.photo_url,
         conditions=patient.conditions,
         notes=patient.notes,
-        wearable=None,
+        wearable=None,version=patient.version,owner_name=owner_name,
     )
+
+
+async def owned_record(db,patient_id,user,version):
+    row=await db.scalar(select(Patient).where(Patient.id==patient_id).with_for_update().execution_options(populate_existing=True))
+    if row is None:raise not_found()
+    owner=await db.scalar(select(PatientMember.id).where(PatientMember.patient_id==patient_id,PatientMember.user_id==user.id,PatientMember.is_owner.is_(True),PatientMember.role==RoleType.FAMILY))
+    if owner is None:raise forbidden('Solo el familiar responsable puede editar, archivar o restaurar esta ficha.')
+    if row.version!=version:raise AppError(409,'PATIENT_VERSION_CONFLICT','La ficha cambió en otra pantalla. Actualiza el listado y revisa los datos antes de guardar.')
+    return row
+
+@router.patch('/{patient_id}')
+async def edit_patient(patient_id:UUID,payload:PatientEditRequest,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    row=await owned_record(db,patient_id,user,payload.version)
+    if row.archived_at:raise AppError(409,'PATIENT_ARCHIVED','Restaura la ficha antes de editarla.')
+    row.full_name,row.birth_date,row.notes=payload.full_name,payload.birth_date,payload.notes
+    row.version+=1;await db.commit()
+    return {'patient_id':row.id,'version':row.version,'full_name':row.full_name}
+
+@router.post('/{patient_id}/archive')
+async def archive_patient(patient_id:UUID,payload:PatientVersionRequest,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    row=await owned_record(db,patient_id,user,payload.version)
+    if row.archived_at is None:
+        row.archived_at=datetime.now(timezone.utc);row.version+=1
+        await db.execute(update(CircleInvitation).where(CircleInvitation.patient_id==patient_id,CircleInvitation.accepted_at.is_(None)).values(expires_at=row.archived_at))
+        await db.commit()
+    return {'patient_id':row.id,'version':row.version,'archived':True}
+
+@router.post('/{patient_id}/restore')
+async def restore_patient(patient_id:UUID,payload:PatientVersionRequest,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    row=await owned_record(db,patient_id,user,payload.version)
+    if row.archived_at is not None:row.archived_at=None;row.version+=1;await db.commit()
+    return {'patient_id':row.id,'version':row.version,'archived':False}

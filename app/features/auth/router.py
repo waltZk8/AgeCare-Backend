@@ -6,6 +6,8 @@ Corresponde a `lib/features/auth/` del frontend: implementa registro y login.
 Incluye refresh rotatorio y logout revocable. Recuperación de contraseña pendiente.
 """
 import logging
+from uuid import UUID
+from types import SimpleNamespace
 from fastapi import APIRouter, Depends, status, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +19,7 @@ from app.features.auth.service import login_user, register_user
 from app.features.email_confirmation import issue_confirmation
 from app.models.enums import RoleType
 from app.features.auth.sessions import request_origin, set_cookie, clear_cookie, refresh as rotate_session, revoke, COOKIE
+from app.features.auth.sessions import session_metadata, supersede_previous, inspect_session, revoke_access, cookie_family, require_context
 from app.core.exceptions import unauthorized
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -40,9 +43,11 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ) -> LoginResponse:
     user, access_token, refresh_token = await login_user(db, payload, request_origin(request))
+    await supersede_previous(db,request)
     set_cookie(response, refresh_token)
     return LoginResponse(
         user_id=user.id,
+        session_id=session_metadata(access_token)['session_id'],
         email=user.email,
         role=None,
         access_token=access_token,
@@ -73,9 +78,11 @@ async def register(
     se asigna mediante membresía; elegir un perfil no concede ese acceso.
     """
     user, access_token, refresh_token = await register_user(db, payload, request_origin(request))
+    await supersede_previous(db,request)
     set_cookie(http_response, refresh_token)
     response = RegisterResponse(
         user_id=user.id,
+        session_id=session_metadata(access_token)['session_id'],
         email=user.email,
         role=None,  # ver docstring de RegisterResponse
         access_token=access_token,
@@ -96,6 +103,14 @@ async def register(
 class SessionToken(BaseModel):
     model_config = ConfigDict(extra='forbid')
     refresh_token: str | None = Field(default=None, min_length=1, max_length=2048)
+    expected_user_id: UUID | None = None
+    expected_session_id: UUID | None = None
+
+
+@router.get('/session')
+async def current_session(request:Request,response:Response,db:AsyncSession=Depends(get_db)):
+    response.headers['Cache-Control']='private, no-store'
+    return await inspect_session(db,request.cookies.get(COOKIE),request)
 
 
 @router.post('/refresh', dependencies=[Depends(simple_rate_limit(max_requests=30, window_seconds=60))])
@@ -104,15 +119,25 @@ async def refresh_endpoint(request: Request, response: Response, payload: Sessio
     token = payload.refresh_token if explicit else request.cookies.get(COOKIE)
     if not token:
         raise unauthorized('Inicia sesión para continuar.')
-    access, refresh_token = await rotate_session(db, token, request, explicit)
+    access, refresh_token = await rotate_session(db,token,request,explicit,payload.expected_user_id if payload else None,payload.expected_session_id if payload else None)
     set_cookie(response, refresh_token)
     response.headers['Cache-Control'] = 'private, no-store'
-    return {'access_token':access, 'refresh_token':refresh_token}
+    return {'access_token':access, 'refresh_token':refresh_token,**session_metadata(access)}
 
 
 @router.post('/logout', status_code=204)
 async def logout_endpoint(request: Request, response: Response, payload: SessionToken | None = None, db: AsyncSession=Depends(get_db)):
+    bearer=request.headers.get('authorization','')
+    cookie=request.cookies.get(COOKIE)
+    if bearer.startswith('Bearer '):
+        family=await revoke_access(db,bearer[7:],request)
+        if cookie_family(cookie)==family:clear_cookie(response)
+        return
     explicit = bool(payload and payload.refresh_token)
-    token = payload.refresh_token if explicit else request.cookies.get(COOKIE)
+    token = payload.refresh_token if explicit else cookie
+    if not token:return
+    if not explicit:
+        state=await inspect_session(db,token,request)
+        require_context(SimpleNamespace(user_id=state['user_id'],family_id=state['session_id']),payload.expected_user_id if payload else None,payload.expected_session_id if payload else None)
     await revoke(db, token, request, explicit)
-    clear_cookie(response)
+    if cookie_family(token)==cookie_family(cookie):clear_cookie(response)

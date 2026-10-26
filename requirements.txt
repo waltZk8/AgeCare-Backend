@@ -36,3 +36,6 @@ pypdf==6.21.2
 pywebpush==2.5.0
 Pillow==12.3.0
 tzdata==2026.5
+
+# Decodificación y normalización de notas de voz; ruedas incluyen FFmpeg.
+av==19.0.2

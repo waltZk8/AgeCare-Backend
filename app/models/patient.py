@@ -7,9 +7,9 @@ autorización se resuelve siempre contra `patient_members` (ver
 patient_member.py), nunca contra el dueño de la sesión directamente.
 """
 import uuid
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import Date, Enum, String, Text
+from sqlalchemy import Date, DateTime, Integer, Enum, String, Text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -24,6 +24,9 @@ class Patient(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default='1')
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     birth_date: Mapped[date] = mapped_column(Date, nullable=False)

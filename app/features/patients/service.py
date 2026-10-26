@@ -61,7 +61,7 @@ async def get_patient_for_member(db: AsyncSession, patient_id: UUID, user: User)
       los endpoints clínicos descritos en la sección 2.7 (matriz de
       permisos por rol).
     """
-    patient = await db.scalar(select(Patient).where(Patient.id == patient_id))
+    patient = await db.scalar(select(Patient).where(Patient.id == patient_id,Patient.archived_at.is_(None)))
     if patient is None:
         raise not_found()
 
