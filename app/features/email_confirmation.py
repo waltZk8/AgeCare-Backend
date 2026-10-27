@@ -41,7 +41,7 @@ def token_digest(token: str) -> str:
 def confirmation_email(name: str, url: str, origin: str) -> tuple[str, str]:
     safe_name, safe_url = html.escape(name), html.escape(url, quote=True)
     logo = html.escape(origin.rstrip("/") + "/assets/agecare-logo-transparente.png", quote=True)
-    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><img src="{logo}" alt="AgeCare" width="110" height="110"><h1 style="font-size:26px">Hola, {safe_name}</h1><p>Bienvenido a AgeCare. Gracias por crear tu cuenta para organizar el cuidado y mantener el contacto.</p><p>Confirma que este correo te pertenece:</p><p style="padding:20px 0"><a href="{safe_url}" style="background:#3545b4;color:#ffffff;padding:16px 24px;border-radius:12px;text-decoration:none;font-weight:bold">Confirmar mi correo</a></p><div style="background:#ece7fa;padding:16px;border-radius:12px">El enlace vence en 24 horas y se puede usar una sola vez.</div><p style="border-left:4px solid #ffd447;padding-left:12px">Si no creaste esta cuenta, puedes ignorar este mensaje.</p><p style="font-size:13px">AgeCare · Cuidar también es estar presente.</p></td></tr></table></td></tr></table></body></html>'''
+    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><img src="{logo}" alt="AgeCare" width="110" height="110"><h1 style="font-size:26px">Hola, {safe_name}</h1><p>Bienvenido a AgeCare. Gracias por crear tu cuenta para organizar el cuidado y mantener el contacto.</p><p>Confirma que este correo te pertenece:</p><p style="padding:20px 0"><a href="{safe_url}" style="background:#3545b4;color:#ffffff;padding:16px 24px;border-radius:12px;text-decoration:none;font-weight:bold">Confirmar mi correo</a></p><div style="background:#ece7fa;padding:16px;border-radius:12px">El enlace vence en 24 horas.</div><p style="border-left:4px solid #ffd447;padding-left:12px">Si no creaste esta cuenta, puedes ignorar este mensaje.</p><p style="font-size:13px">AgeCare · Cuidar también es estar presente.</p></td></tr></table></td></tr></table></body></html>'''
     return content, f"Hola, {name}. Bienvenido a AgeCare. Confirma tu correo: {url}\nEl enlace vence en 24 horas. Si no creaste la cuenta, ignora este mensaje."
 
 async def send_confirmation_message(user: User, url: str) -> bool:
@@ -95,7 +95,7 @@ async def resend(db: AsyncSession = Depends(get_db), user: User = Depends(get_cu
 @router.post("/verify-email", dependencies=[Depends(simple_rate_limit(max_requests=10, window_seconds=60))])
 async def verify(payload: ConfirmationRequest, db: AsyncSession = Depends(get_db)):
     now = datetime.now(timezone.utc)
-    criteria=(EmailConfirmation.token_hash == token_digest(payload.token), EmailConfirmation.used_at.is_(None), EmailConfirmation.expires_at > now)
+    criteria=(EmailConfirmation.token_hash == token_digest(payload.token), EmailConfirmation.expires_at > now)
     record = await db.scalar(select(EmailConfirmation).where(*criteria))
     if record is None:
         raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido o ya venció. Inicia sesión y solicita otro correo.")
@@ -103,10 +103,15 @@ async def verify(payload: ConfirmationRequest, db: AsyncSession = Depends(get_db
     user = await db.scalar(select(User).where(User.id == record.user_id).with_for_update())
     if user is None:
         raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido.")
-    record = await db.scalar(select(EmailConfirmation).where(*criteria).with_for_update())
+    record = await db.scalar(select(EmailConfirmation).where(*criteria).with_for_update().execution_options(populate_existing=True))
     if record is None:
         raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido o ya fue utilizado.")
+    if record.used_at is not None:
+        if not user.email_verified:
+            raise AppError(400, "INVALID_CONFIRMATION", "El enlace ya fue utilizado. Inicia sesión y revisa el estado de tu correo.")
+        # Repetir la confirmación no autentica, no renueva sesiones ni cambia cuentas.
+        return {"email_verified": True, "user_id": user.id, "already_verified": True}
     user.email_verified = True
     record.used_at = now
     await db.commit()
-    return {"email_verified": True,"user_id":user.id}
+    return {"email_verified": True,"user_id":user.id,"already_verified":False}

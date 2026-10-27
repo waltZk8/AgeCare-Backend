@@ -64,14 +64,17 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         r=await self.client.post(f'/api/v1/patients/{self.patient.id}/invitations',headers=self.headers(self.owner),json={"email":self.caregiver.email,"role":"caregiver"})
         self.assertEqual(r.status_code,201);return r.json()['token']
 
-    async def test_register_profile_confirmation_single_use_and_hash_only(self):
+    async def test_register_profile_confirmation_is_idempotent_and_hash_only(self):
         r=await self.client.post('/api/v1/auth/register',json={"full_name":"Persona ficticia","email":"doctor@example.com","password":"Synthetic123!","profile_role":"doctor"})
         self.assertEqual(r.status_code,201);body=r.json();self.assertEqual(body['profile_role'],'doctor');self.assertEqual(body['confirmation_status'],'sent');self.assertFalse(body['email_verified'])
         token=self.deliveries[0][1].split('#confirmar=')[1]
         async with self.sessions() as db:
             record=await db.scalar(select(EmailConfirmation));self.assertEqual(record.token_hash,token_digest(token));self.assertNotEqual(record.token_hash,token)
         verified=await self.client.post('/api/v1/auth/verify-email',json={'token':token});self.assertEqual(verified.status_code,200)
-        repeated=await self.client.post('/api/v1/auth/verify-email',json={'token':token});self.assertEqual(repeated.status_code,400)
+        async with self.sessions() as db:used=(await db.scalar(select(EmailConfirmation))).used_at
+        repeated=await self.client.post('/api/v1/auth/verify-email',json={'token':token});self.assertEqual(repeated.status_code,200);self.assertTrue(repeated.json()['already_verified'])
+        self.assertNotIn('access_token',repeated.json());self.assertEqual(repeated.json()['user_id'],body['user_id'])
+        async with self.sessions() as db:self.assertEqual((await db.scalar(select(EmailConfirmation))).used_at,used)
         me=await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+body['access_token']});self.assertTrue(me.json()['email_verified']);self.assertEqual(me.json()['profile_role'],'doctor')
         create=await self.client.post('/api/v1/patients',headers={'Authorization':'Bearer '+body['access_token']},json={'full_name':'Persona ficticia','birth_date':'1950-01-01'});self.assertEqual(create.status_code,403)
 
@@ -138,3 +141,13 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Hola, <img',rendered);self.assertIn('Hola, &lt;img',rendered)
         for value in ['AgeCare','#3545b4','#ece7fa','#ffd447','agecare-logo-transparente.png','Confirmar mi correo']:self.assertIn(value,rendered)
         self.assertIn('24 horas',plain)
+
+    async def test_repeated_confirmation_cannot_confirm_the_authenticated_other_account(self):
+        token='idempotent-confirmation-fixture-token-with-entropy'
+        async with self.sessions() as db:
+            other=await db.get(User,self.other.id);other.email_verified=False
+            db.add(EmailConfirmation(user_id=self.owner.id,token_hash=token_digest(token),used_at=datetime.now(timezone.utc),expires_at=datetime.now(timezone.utc)+timedelta(hours=1)))
+            await db.commit()
+        response=await self.client.post('/api/v1/auth/verify-email',headers=self.headers(self.other),json={'token':token})
+        self.assertEqual(response.status_code,200);self.assertTrue(response.json()['already_verified']);self.assertEqual(response.json()['user_id'],str(self.owner.id));self.assertNotIn('access_token',response.json());self.assertNotIn('set-cookie',response.headers)
+        async with self.sessions() as db:self.assertFalse((await db.get(User,self.other.id)).email_verified)
