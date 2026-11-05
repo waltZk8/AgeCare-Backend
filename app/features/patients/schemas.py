@@ -10,7 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.enums import SexType
+from app.models.enums import SexType, RoleType
 
 
 class PatientCreateRequest(BaseModel):
@@ -77,6 +77,7 @@ class PatientDetailResponse(BaseModel):
     wearable: WearableStatusOut | None = None
     version:int=1
     owner_name:str|None=None
+    role:RoleType|None=None
 
 
 class PatientEditRequest(BaseModel):

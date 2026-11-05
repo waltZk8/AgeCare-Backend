@@ -75,6 +75,7 @@ async def get_patient_endpoint(
         conditions=patient.conditions,
         notes=patient.notes,
         wearable=None,version=patient.version,owner_name=owner_name,
+        role=await db.scalar(select(PatientMember.role).where(PatientMember.patient_id==patient.id,PatientMember.user_id==current_user.id)),
     )
 
 

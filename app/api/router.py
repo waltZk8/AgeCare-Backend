@@ -42,3 +42,9 @@ api_v1_router.include_router(push_router)
 
 from app.features.chat_attachments import router as chat_attachments_router
 api_v1_router.include_router(chat_attachments_router)
+
+from app.features.medications import router as medication_router
+api_v1_router.include_router(medication_router)
+
+from app.features.vitals import router as vitals_router
+api_v1_router.include_router(vitals_router)

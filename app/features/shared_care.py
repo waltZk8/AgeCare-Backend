@@ -140,14 +140,13 @@ async def photos(patient_id: UUID, response: Response, db: AsyncSession = Depend
     rows = await db.scalars(select(CirclePhoto).where(CirclePhoto.patient_id == patient_id).order_by(CirclePhoto.created_at.desc(), CirclePhoto.id.desc()).limit(20))
     return {'items': [{'photo_id': row.id, 'caption': row.caption, 'created_at': row.created_at,
                        'can_delete': membership.role == RoleType.FAMILY and (membership.is_owner or row.author_id == user.id)} for row in rows],
-            'can_upload': membership.role == RoleType.FAMILY}
+            'can_upload': membership.role in (RoleType.FAMILY, RoleType.CAREGIVER)}
 
 
 @router.post('/photos', status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=4, window_seconds=60))])
 async def upload_photo(patient_id: UUID, request: Request, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
-    if membership.role != RoleType.FAMILY:
-        raise forbidden()
+    require_capability(membership, 'photos.write')
     body = bytearray()
     async for chunk in request.stream():
         if len(body)+len(chunk)>MAX_BODY_BYTES:
