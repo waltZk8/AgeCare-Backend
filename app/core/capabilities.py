@@ -5,7 +5,7 @@ from app.core.exceptions import forbidden
 COMMON = {'profile.read', 'controls.read', 'chat.read', 'circle.read', 'assistant.read'}
 ROLE_CAPABILITIES = {
     RoleType.FAMILY: COMMON | {'photos.read', 'photos.write', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.write'},
-    RoleType.CAREGIVER: COMMON | {'photos.read', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.write'},
+    RoleType.CAREGIVER: COMMON | {'photos.read', 'photos.write', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.write'},
     RoleType.DOCTOR: COMMON | {'controls.write'},
     RoleType.ELDER: COMMON | {'photos.read', 'routine.read', 'routine.status', 'chat.write'},
 }

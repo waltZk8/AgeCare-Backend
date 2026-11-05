@@ -77,6 +77,12 @@ class SharedCareTests(unittest.IsolatedAsyncioTestCase):
     def headers(self, role):
         return {'Authorization': 'Bearer '+create_access_token(self.users[role].id)}
 
+    async def test_detail_role_is_current_membership_not_profile(self):
+        for role in ['family','caregiver','doctor','elder']:
+            response=await self.client.get(self.path,headers=self.headers(role))
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()['role'],role)
+
     async def test_controls_shared_edit_conflict_and_elder_read_only(self):
         created = await self.client.post(self.path+'/controls', headers=self.headers('family'), json={'control_date':'2026-10-20', 'notes':'Control ficticio'})
         self.assertEqual(created.status_code, 201)
@@ -121,11 +127,22 @@ class SharedCareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(url, headers=self.headers('outsider'))).status_code,403)
         self.assertEqual((await self.client.get(url)).status_code,401)
         self.assertEqual((await self.client.get(self.path+'/photos/'+str(uuid4()), headers=self.headers('elder'))).status_code,404)
-        for role in ['elder','doctor','caregiver']:
+        for role in ['elder','doctor']:
             self.assertEqual((await self.upload(role)).status_code,403)
             self.assertEqual((await self.client.delete(url, headers=self.headers(role))).status_code,403)
+        self.assertEqual((await self.client.delete(url, headers=self.headers('caregiver'))).status_code,403)
         self.assertEqual((await self.client.delete(url, headers=self.headers('family'))).status_code,204)
         self.assertEqual((await self.client.get(url, headers=self.headers('elder'))).status_code,404)
+
+    async def test_caregiver_shares_photo_family_reads_and_outsider_cannot(self):
+        self.assertTrue((await self.client.get(self.path+'/photos', headers=self.headers('caregiver'))).json()['can_upload'])
+        created = await self.upload('caregiver')
+        self.assertEqual(created.status_code,201)
+        photo_id = created.json()['photo_id']
+        self.assertEqual((await self.client.get(self.path+'/photos/'+photo_id, headers=self.headers('family'))).status_code,200)
+        listing = (await self.client.get(self.path+'/photos',headers=self.headers('family'))).json()
+        self.assertTrue(listing['items'][0]['can_delete'])
+        self.assertEqual((await self.client.post(self.path+'/photos',headers=self.headers('outsider'),json={'caption':'No permitido','image_base64':base64.b64encode(picture()).decode()})).status_code,403)
 
     async def test_invalid_images_and_body_limit(self):
         self.assertEqual((await self.upload(raw=b'<svg onload="alert(1)"></svg>')).status_code,422)
