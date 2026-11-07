@@ -1,24 +1,31 @@
 import unittest
-from unittest.mock import AsyncMock, patch
-
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from fastapi.testclient import TestClient
 from app.main import app
+from app.core.database import get_db
 
 
 class ReadinessTests(unittest.TestCase):
-    def test_ready_requires_successful_database_query(self):
-        session = AsyncMock()
-        with patch("app.core.database.AsyncSessionLocal") as factory:
-            factory.return_value.__aenter__ = AsyncMock(return_value=session)
-            factory.return_value.__aexit__ = AsyncMock(return_value=False)
-            with TestClient(app) as client:
-                response = client.get("/ready")
-            self.assertEqual(response.status_code, 200)
-            session.execute.assert_awaited_once()
+    def setUp(self):
+        self.db=SimpleNamespace(execute=AsyncMock(return_value=None))
+        async def database(): yield self.db
+        app.dependency_overrides[get_db]=database
+        self.client=TestClient(app)
 
-    def test_database_error_returns_503_without_credentials(self):
-        with patch("app.core.database.AsyncSessionLocal", side_effect=RuntimeError("private-connection-detail")):
-            with TestClient(app) as client:
-                response = client.get("/ready")
-            self.assertEqual(response.status_code, 503)
-            self.assertNotIn("private-connection-detail", response.text)
+    def tearDown(self):
+        self.client.close()
+        app.dependency_overrides.clear()
+
+    def test_ready_uses_the_business_database_dependency(self):
+        result=self.client.get('/ready')
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.json(),{'status':'ready'})
+        self.db.execute.assert_awaited_once()
+
+    def test_database_failure_is_unavailable_without_private_detail(self):
+        self.db.execute.side_effect=ConnectionError('private-connection-detail')
+        result=self.client.get('/ready')
+        self.assertEqual(result.status_code,503)
+        self.assertEqual(result.json(),{'status':'database_unavailable'})
+        self.assertNotIn('private-connection-detail',result.text)

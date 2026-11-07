@@ -9,11 +9,12 @@ virtual, variables de entorno y migraciones).
 """
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_v1_router
 from app.core.config import get_settings
+from app.core.database import get_db
 from app.core.exceptions import register_exception_handlers
 from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
@@ -87,13 +88,13 @@ async def health_v1() -> dict:
 
 
 @app.get('/ready',tags=['health'])
-async def readiness():
+async def readiness(db=Depends(get_db)):
     from sqlalchemy import text
-    from app.core.database import AsyncSessionLocal
     from fastapi.responses import JSONResponse
     try:
-        async with AsyncSessionLocal() as session:
-            await session.execute(text('SELECT 1'))
+        # Use the same dependency as business routes, including the isolated
+        # QA override; never probe an unrelated database connection.
+        await db.execute(text('SELECT 1'))
         return {'status':'ready'}
     except Exception:
         return JSONResponse(status_code=503,content={'status':'database_unavailable'})
