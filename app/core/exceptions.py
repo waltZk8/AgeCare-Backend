@@ -27,6 +27,8 @@ Este módulo define:
     401, 403, 404, 422, 429 y 500 tal como pide el requerimiento 4 del MVP.
 """
 import logging
+import traceback
+from pathlib import Path
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -106,6 +108,16 @@ def _error_body(code: str, message: str, request_id: str, details: list | None =
     }
 
 
+def safe_internal_error(request: Request, exc: Exception) -> JSONResponse:
+    request_id = get_request_id(request)
+    locations = ';'.join(f'{Path(frame.filename).name}:{frame.lineno}:{frame.name}'
+        for frame in traceback.extract_tb(exc.__traceback__)[-12:])
+    logger.error('unhandled_error type=%s locations=%s request_id=%s',
+        type(exc).__name__, locations, request_id)
+    return JSONResponse(status_code=500, content=_error_body(
+        'INTERNAL_ERROR', 'Algo salió mal de nuestro lado. Intenta más tarde.', request_id))
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Registra todos los manejadores de excepción globales en la app FastAPI."""
 
@@ -176,17 +188,4 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        request_id = get_request_id(request)
-        # Se loguea el stack trace completo del lado del servidor (con el
-        # request_id como llave de correlación) pero NUNCA se expone el
-        # detalle interno al cliente: solo el mensaje genérico de la sección
-        # 2.5 de la especificación.
-        logger.exception("Error no controlado [request_id=%s]", request_id)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content=_error_body(
-                "INTERNAL_ERROR",
-                "Algo salió mal de nuestro lado. Intenta más tarde.",
-                request_id,
-            ),
-        )
+        return safe_internal_error(request, exc)

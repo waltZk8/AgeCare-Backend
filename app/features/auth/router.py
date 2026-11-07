@@ -3,7 +3,8 @@ Router del feature `auth`.
 
 Corresponde a `lib/features/auth/` del frontend: implementa registro y login.
 
-Incluye refresh rotatorio y logout revocable. Recuperación de contraseña pendiente.
+Incluye refresh rotatorio y logout revocable. La recuperación está separada
+en password_recovery.py, con token de un uso y revocación de todas las sesiones.
 """
 import logging
 from uuid import UUID

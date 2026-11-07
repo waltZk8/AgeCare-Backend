@@ -27,3 +27,4 @@ __all__ = ["User", "Patient", "PatientMember"]
 from app.models.medication import Medication, ScheduledDose  # noqa: F401
 
 from app.models.vital import VitalReading  # noqa: F401
+from app.models.password_reset import PasswordReset  # noqa: F401

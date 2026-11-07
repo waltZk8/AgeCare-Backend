@@ -19,6 +19,9 @@ from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
 
 logging.basicConfig(level=logging.INFO)
+# Replaced by templated metadata in RequestIDMiddleware; default ASGI access
+# logs include concrete patient IDs and query strings.
+logging.getLogger('uvicorn.access').disabled = True
 
 settings = get_settings()
 log_email_configuration(settings, source="startup")

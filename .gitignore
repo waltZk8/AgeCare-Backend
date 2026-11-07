@@ -21,3 +21,6 @@ __pycache__/
 # Logs locales
 *.log
 migracion-offline.sql
+
+# Synthetic local QA databases are never repository data.
+.qa-local/

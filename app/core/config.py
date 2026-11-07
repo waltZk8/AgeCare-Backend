@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True)
 
     # --- Aplicación ---
     app_name: str = "AgeCare API"
@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # HS256 para el MVP (ver sección 2.2 de la Especificación de Endpoints).
     # En producción este secreto DEBE venir de Azure Key Vault, nunca de un
     # valor por defecto en el código. Es obligatorio configurarlo en el servidor.
-    jwt_secret: str = Field(min_length=32)
+    jwt_secret: str = Field(min_length=32, repr=False)
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 30
@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     ai_enabled: bool = False
     ai_model: str = ""
     ai_timeout_seconds: int = Field(default=60, ge=10, le=120)
-    nvidia_api_key: str = ""
+    nvidia_api_key: str = Field(default="", repr=False)
     # Render Free bloquea los puertos SMTP habituales; correo vía HTTPS.
     email_enabled: bool = False
     brevo_api_key: SecretStr = SecretStr("")

@@ -32,9 +32,9 @@ anyio==4.15.1
 
 # --- Cliente HTTP (usado en pruebas/scripts, opcional para producción) ---
 httpx==0.28.1
-pypdf==6.21.2
+pypdf==6.21.4
 pywebpush==2.5.0
-Pillow==12.3.0
+Pillow==13.0.0
 tzdata==2026.5
 
 # Decodificación y normalización de notas de voz; ruedas incluyen FFmpeg.

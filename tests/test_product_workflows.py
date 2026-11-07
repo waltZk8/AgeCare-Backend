@@ -24,6 +24,24 @@ from app.models.product import RefreshSession
 
 
 class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_circle_overview_is_scoped_and_respects_doctor_agenda_permission(self):
+        await self.activity('Actividad de A')
+        for name in ('a','caregiver','elder'):
+            response=await self.client.get(self.path+'/overview',headers=self.headers(name))
+            self.assertEqual(response.status_code,200,response.text)
+            body=response.json()
+            self.assertTrue(body['agenda_available'])
+            self.assertEqual(body['activities'][0]['title'],'Actividad de A')
+            self.assertEqual(body['date'],self.today.isoformat())
+            self.assertEqual(response.headers['cache-control'],'private, no-store')
+        doctor=await self.client.get(self.path+'/overview',headers=self.headers('doctor'))
+        self.assertEqual(doctor.status_code,200)
+        self.assertFalse(doctor.json()['agenda_available'])
+        self.assertEqual(doctor.json()['activities'],[])
+        denied=await self.client.get(self.path+'/overview',headers=self.headers('b'))
+        self.assertEqual(denied.status_code,403)
+        self.assertNotIn('Actividad de A',denied.text)
+
     @classmethod
     def setUpClass(cls):
         cls.password=hash_password('Synthetic123!')

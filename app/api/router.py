@@ -48,3 +48,7 @@ api_v1_router.include_router(medication_router)
 
 from app.features.vitals import router as vitals_router
 api_v1_router.include_router(vitals_router)
+from app.features.auth.password_recovery import router as recovery_router
+api_v1_router.include_router(recovery_router)
+from app.features.circle_overview import router as overview_router
+api_v1_router.include_router(overview_router)

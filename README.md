@@ -1,3 +1,5 @@
+> Avance móvil 06/11/2026: ver [estado y límites](docs/continuidad-20261106/ESTADO_Y_ENTREGA.md), [manual técnico](docs/continuidad-20261106/MANUAL_TECNICO.md) y [QA](docs/continuidad-20261106/RESULTADOS_QA.md). La rama de revisión conserva la versión oficial y utiliza datos ficticios.
+
 # AgeCare · API de coordinación del cuidado
 
 Backend para coordinar a Familia, Cuidador, Médico y Adulto mayor mediante cuentas y círculos de cuidado con permisos por recurso.

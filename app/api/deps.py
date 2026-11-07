@@ -21,6 +21,7 @@ from app.core.security import decode_payload
 from app.models.product import RefreshSession
 from datetime import datetime, timezone
 from app.models.user import User
+from app.models.password_reset import PasswordReset
 
 # auto_error=False: si falta el header devolvemos NUESTRO formato de error
 # (unauthorized()) en vez de que Starlette/FastAPI arme uno propio distinto
@@ -55,5 +56,9 @@ async def get_current_user(
         active = await db.scalar(select(RefreshSession.id).where(RefreshSession.family_id==UUID(claims['sid']), RefreshSession.user_id==user_id, RefreshSession.revoked_at.is_(None), RefreshSession.used_at.is_(None), RefreshSession.expires_at > datetime.now(timezone.utc)).limit(1))
         if active is None:
             raise unauthorized('La sesión se cerró. Inicia sesión nuevamente.')
+    else:
+        reset = await db.scalar(select(PasswordReset.id).where(PasswordReset.user_id == user_id, PasswordReset.used_at.is_not(None)).limit(1))
+        if reset is not None:
+            raise unauthorized('La contraseña cambió. Inicia sesión nuevamente.')
 
     return user
