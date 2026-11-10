@@ -2,7 +2,7 @@
 
 ## Requisitos
 
-Python 3.12 y PostgreSQL. El archivo [docker-compose.yml](../docker-compose.yml) permite iniciar una base PostgreSQL 16 local si Docker ya está disponible; no contiene un servicio API.
+Python 3.12 y PostgreSQL. El archivo [docker-compose.yml](../docker-compose.yml) inicia PostgreSQL 16 para desarrollo con puerto publicado en `127.0.0.1`. Inicia la API por separado.
 
 Desde la raíz del repositorio, crear un entorno e instalar dependencias:
 
