@@ -26,7 +26,6 @@ def log_email_configuration(settings, source="request") -> list[str]:
         "EMAIL_ENABLED": bool(settings.email_enabled),
         "BREVO_API_KEY": bool(settings.brevo_api_key.get_secret_value().strip()),
         "EMAIL_FROM": bool(settings.email_from),
-        "APP_PUBLIC_URL": str(settings.app_public_url).startswith("https://"),
     }
     missing = [name for name, ready in checks.items() if not ready]
     if missing:
@@ -38,11 +37,10 @@ def log_email_configuration(settings, source="request") -> list[str]:
 def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
-def confirmation_email(name: str, url: str, origin: str) -> tuple[str, str]:
-    safe_name, safe_url = html.escape(name), html.escape(url, quote=True)
-    logo = html.escape(origin.rstrip("/") + "/assets/agecare-logo-transparente.png", quote=True)
-    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><img src="{logo}" alt="AgeCare" width="110" height="110"><h1 style="font-size:26px">Hola, {safe_name}</h1><p>Bienvenido a AgeCare. Gracias por crear tu cuenta para organizar el cuidado y mantener el contacto.</p><p>Confirma que este correo te pertenece:</p><p style="padding:20px 0"><a href="{safe_url}" style="background:#3545b4;color:#ffffff;padding:16px 24px;border-radius:12px;text-decoration:none;font-weight:bold">Confirmar mi correo</a></p><div style="background:#ece7fa;padding:16px;border-radius:12px">El enlace vence en 24 horas.</div><p style="border-left:4px solid #ffd447;padding-left:12px">Si no creaste esta cuenta, puedes ignorar este mensaje.</p><p style="font-size:13px">AgeCare · Cuidar también es estar presente.</p></td></tr></table></td></tr></table></body></html>'''
-    return content, f"Hola, {name}. Bienvenido a AgeCare. Confirma tu correo: {url}\nEl enlace vence en 24 horas. Si no creaste la cuenta, ignora este mensaje."
+def confirmation_email(name: str, token: str, origin: str) -> tuple[str, str]:
+    safe_name, safe_token = html.escape(name), html.escape(token)
+    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><h1 style="font-size:26px;color:#3545b4">AgeCare</h1><p>Hola, {safe_name}. Gracias por crear tu cuenta.</p><p>Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo:</p><p style="background:#ece7fa;padding:16px;border-radius:12px;overflow-wrap:anywhere;font-family:monospace">{safe_token}</p><p>El código vence en 24 horas y se usa una sola vez. Si no creaste esta cuenta, ignora este mensaje.</p></td></tr></table></td></tr></table></body></html>'''
+    return content, f"Hola, {name}. Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo: {token}\nVence en 24 horas. Si no creaste la cuenta, ignora este mensaje."
 
 async def send_confirmation_message(user: User, url: str) -> bool:
     settings = get_settings()
@@ -81,8 +79,7 @@ async def issue_confirmation(db: AsyncSession, user: User) -> str:
     await db.execute(delete(EmailConfirmation).where(EmailConfirmation.user_id == user.id))
     db.add(EmailConfirmation(user_id=user.id, token_hash=token_digest(token), expires_at=now + timedelta(hours=24)))
     await db.commit()
-    url = str(settings.app_public_url).rstrip("/") + "/conectado/#confirmar=" + token
-    return "sent" if await send_confirmation_message(user, url) else "failed"
+    return "sent" if await send_confirmation_message(user, token) else "failed"
 
 class ConfirmationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
