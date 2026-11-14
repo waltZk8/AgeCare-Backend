@@ -81,7 +81,7 @@ async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:
     await db.commit()
     patient = await db.get(Patient, patient_id)
     url = str(get_settings().app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
-    delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, url)
+    delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, token)
     invitation.delivery_status=delivery
     invitation.last_sent_at=datetime.now(timezone.utc)
     await db.commit()

@@ -67,7 +67,7 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
     async def test_register_profile_confirmation_is_idempotent_and_hash_only(self):
         r=await self.client.post('/api/v1/auth/register',json={"full_name":"Persona ficticia","email":"doctor@example.com","password":"Synthetic123!","profile_role":"doctor"})
         self.assertEqual(r.status_code,201);body=r.json();self.assertEqual(body['profile_role'],'doctor');self.assertEqual(body['confirmation_status'],'sent');self.assertFalse(body['email_verified'])
-        token=self.deliveries[0][1].split('#confirmar=')[1]
+        token=self.deliveries[0][1]
         async with self.sessions() as db:
             record=await db.scalar(select(EmailConfirmation));self.assertEqual(record.token_hash,token_digest(token));self.assertNotEqual(record.token_hash,token)
         verified=await self.client.post('/api/v1/auth/verify-email',json={'token':token});self.assertEqual(verified.status_code,200)
@@ -82,13 +82,13 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             user=await db.get(User,self.owner.id);user.email_verified=False;await db.commit()
         send=await self.client.post('/api/v1/auth/confirmation-email',headers=self.headers(self.owner));self.assertEqual(send.json()['confirmation_status'],'sent')
-        old=self.deliveries[-1][1].split('#confirmar=')[1]
+        old=self.deliveries[-1][1]
         cooldown=await self.client.post('/api/v1/auth/confirmation-email',headers=self.headers(self.owner));self.assertEqual(cooldown.json()['confirmation_status'],'cooldown')
         async with self.sessions() as db:
             record=await db.scalar(select(EmailConfirmation));record.created_at=datetime.now(timezone.utc)-timedelta(minutes=2);record.expires_at=datetime.now(timezone.utc)-timedelta(minutes=1);await db.commit()
         self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':old})).status_code,400)
         await self.client.post('/api/v1/auth/confirmation-email',headers=self.headers(self.owner))
-        new=self.deliveries[-1][1].split('#confirmar=')[1];self.assertNotEqual(old,new)
+        new=self.deliveries[-1][1];self.assertNotEqual(old,new)
         self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':old})).status_code,400)
         self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':new})).status_code,200)
 
@@ -137,9 +137,10 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await db.scalar(select(PatientMember).where(PatientMember.user_id==self.caregiver.id)))
 
     def test_branded_email_escapes_names_and_links(self):
-        rendered,plain=confirmation_email('<img src=x>','https://agecare.example.com/conectado/#confirmar=fixture','https://agecare.example.com')
+        rendered,plain=confirmation_email('<img src=x>','fixture-code','https://agecare.example.com')
         self.assertNotIn('Hola, <img',rendered);self.assertIn('Hola, &lt;img',rendered)
-        for value in ['AgeCare','#3545b4','#ece7fa','#ffd447','agecare-logo-transparente.png','Confirmar mi correo']:self.assertIn(value,rendered)
+        for value in ['AgeCare','#3545b4','#ece7fa','fixture-code','Confirmar correo']:self.assertIn(value,rendered)
+        self.assertNotIn('/conectado/', rendered)
         self.assertIn('24 horas',plain)
 
     async def test_repeated_confirmation_cannot_confirm_the_authenticated_other_account(self):
