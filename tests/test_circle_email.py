@@ -140,7 +140,8 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         rendered,plain=confirmation_email('<img src=x>','fixture-code','https://agecare.example.com')
         self.assertNotIn('Hola, <img',rendered);self.assertIn('Hola, &lt;img',rendered)
         for value in ['AgeCare','#3545b4','#ece7fa','fixture-code','Confirmar correo']:self.assertIn(value,rendered)
-        self.assertNotIn('/conectado/', rendered)
+        self.assertIn('fixture-code', rendered)
+        self.assertIn('/conectado/#confirmar=fixture-code', plain)
         self.assertIn('24 horas',plain)
 
     async def test_repeated_confirmation_cannot_confirm_the_authenticated_other_account(self):

@@ -19,7 +19,7 @@ class EmailProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_brevo_contract_and_bounded_request(self):
         result,client,factory=await self.delivery(httpx.Response(201))
         self.assertTrue(result);self.assertEqual(client.post.call_args.args[0],'https://api.brevo.com/v3/smtp/email')
-        payload=client.post.call_args.kwargs['json'];self.assertEqual(payload['sender']['name'],'AgeCare');self.assertEqual(len(payload['to']),1);self.assertIn('Confirmar correo',payload['htmlContent']);self.assertIn('fixture-code',payload['textContent']);self.assertNotIn('/conectado/',payload['textContent'])
+        payload=client.post.call_args.kwargs['json'];self.assertEqual(payload['sender']['name'],'AgeCare');self.assertEqual(len(payload['to']),1);self.assertIn('Confirmar correo',payload['htmlContent']);self.assertIn('fixture-code',payload['textContent']);self.assertIn('/conectado/#confirmar=fixture-code',payload['textContent'])
         self.assertEqual(factory.call_args.kwargs['timeout'],10);self.assertFalse(factory.call_args.kwargs['follow_redirects'])
 
     async def test_rejection_does_not_log_provider_body(self):
@@ -39,9 +39,9 @@ class EmailProviderTests(unittest.IsolatedAsyncioTestCase):
         client.post=AsyncMock(return_value=httpx.Response(201))
         settings=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('fixture-not-live'),email_from='agecare@example.com')
         with patch('app.features.invitation_delivery.get_settings',return_value=settings),patch('app.features.invitation_delivery.httpx.AsyncClient',return_value=client):
-            result=await send_invitation('person@example.com','<Persona>', 'caregiver','synthetic-invitation-code')
+            result=await send_invitation('person@example.com','<Persona>', 'caregiver','synthetic-invitation-code','https://agecare.example.com/conectado/#invitacion=synthetic-invitation-code')
         self.assertEqual(result,'sent')
         payload=client.post.call_args.kwargs['json']
         self.assertIn('synthetic-invitation-code',payload['textContent'])
-        self.assertNotIn('/conectado/',payload['textContent'])
+        self.assertIn('/conectado/#invitacion=synthetic-invitation-code',payload['textContent'])
         self.assertIn('&lt;Persona&gt;',payload['htmlContent'])
