@@ -91,7 +91,7 @@ async def register(
         email_verified=user.email_verified,
     )
     try:
-        response.confirmation_status = await issue_confirmation(db, user)
+        response.confirmation_status = await issue_confirmation(db, user, mobile=request.headers.get('X-AgeCare-Client') == 'mobile')
     except Exception:
         # La cuenta ya quedó creada: no inducir reintentos de registro.
         await db.rollback()

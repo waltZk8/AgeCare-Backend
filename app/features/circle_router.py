@@ -3,7 +3,7 @@ import secrets
 import hashlib
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query, BackgroundTasks
+from fastapi import APIRouter, Depends, Query, BackgroundTasks, Request
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
@@ -50,7 +50,7 @@ class InvitationRequest(BaseModel):
 
 class AcceptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    token: str = Field(min_length=32, max_length=128)
+    token: str = Field(min_length=12, max_length=128)
     expected_patient_id: UUID | None = None
 
 @router.get("/patients/{patient_id}/members")
@@ -60,7 +60,7 @@ async def members(patient_id: UUID, db: AsyncSession = Depends(get_db), user: Us
     return {"items": [{"full_name":name,"role":role.value,"is_owner":owner} for name,role,owner in rows.all()]}
 
 @router.post("/patients/{patient_id}/invitations", status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=5, window_seconds=60))])
-async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:BackgroundTasks, request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     require_capability(await member(db, patient_id, user, owner=True,lock=True), 'circle.invite')
     require_confirmed(user)
     if payload.email.casefold() == user.email.casefold():
@@ -73,7 +73,7 @@ async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:
         existing_member = await db.scalar(select(PatientMember.id).where(PatientMember.patient_id == patient_id, PatientMember.user_id == existing_user.id))
         if existing_member:
             raise AppError(409, 'ALREADY_MEMBER', 'Esta cuenta ya forma parte del círculo.')
-    token = secrets.token_urlsafe(32)
+    token = f'{secrets.randbelow(10**12):012d}' if request.headers.get('X-AgeCare-Client') == 'mobile' else secrets.token_urlsafe(32)
     expiry = datetime.now(timezone.utc) + timedelta(days=7)
     await db.execute(update(CircleInvitation).where(CircleInvitation.patient_id==patient_id,func.lower(CircleInvitation.email)==payload.email.casefold(),CircleInvitation.accepted_at.is_(None)).values(expires_at=datetime.now(timezone.utc)))
     invitation=CircleInvitation(patient_id=patient_id,created_by=user.id,email=payload.email,role=payload.role,token_hash=token_digest(token),expires_at=expiry)

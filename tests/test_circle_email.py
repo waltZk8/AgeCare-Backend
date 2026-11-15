@@ -3,7 +3,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 import httpx
 from pydantic import SecretStr
 from sqlalchemy import JSON, select, func, event
@@ -77,6 +77,36 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:self.assertEqual((await db.scalar(select(EmailConfirmation))).used_at,used)
         me=await self.client.get('/api/v1/users/me',headers={'Authorization':'Bearer '+body['access_token']});self.assertTrue(me.json()['email_verified']);self.assertEqual(me.json()['profile_role'],'doctor')
         create=await self.client.post('/api/v1/patients',headers={'Authorization':'Bearer '+body['access_token']},json={'full_name':'Persona ficticia','birth_date':'1950-01-01'});self.assertEqual(create.status_code,403)
+
+    async def test_mobile_confirmation_code_is_bound_to_logged_in_account(self):
+        r=await self.client.post('/api/v1/auth/register',headers={'X-AgeCare-Client':'mobile'},json={'full_name':'Cuenta movil ficticia','email':'mobile@example.com','password':'Synthetic123!','profile_role':'family'})
+        self.assertEqual(r.status_code,201)
+        code=self.deliveries[-1][1]
+        self.assertRegex(code,r'^[0-9]{12}$')
+        async with self.sessions() as db:
+            record=await db.scalar(select(EmailConfirmation).where(EmailConfirmation.user_id==UUID(r.json()['user_id'])))
+            self.assertEqual(record.token_hash,token_digest(code))
+            self.assertNotEqual(record.token_hash,code)
+            self.assertLess((record.expires_at.replace(tzinfo=timezone.utc)-datetime.now(timezone.utc)).total_seconds(),16*60)
+        endpoint='/api/v1/auth/verify-email-code'
+        self.assertEqual((await self.client.post(endpoint,json={'token':code})).status_code,401)
+        self.assertEqual((await self.client.post(endpoint,headers=self.headers(self.other),json={'token':code})).status_code,400)
+        self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':code})).status_code,422)
+        own={'Authorization':'Bearer '+r.json()['access_token']}
+        ok=await self.client.post(endpoint,headers=own,json={'token':code});self.assertEqual(ok.status_code,200);self.assertEqual(ok.json()['user_id'],r.json()['user_id'])
+        again=await self.client.post(endpoint,headers=own,json={'token':code});self.assertEqual(again.status_code,200);self.assertTrue(again.json()['already_verified'])
+        me=await self.client.get('/api/v1/users/me',headers=own);self.assertTrue(me.json()['email_verified'])
+
+    async def test_mobile_invitation_uses_numeric_code_and_preserves_email_binding(self):
+        with patch('app.features.circle_router.send_invitation',return_value='sent'):
+            r=await self.client.post(f'/api/v1/patients/{self.patient.id}/invitations',headers={**self.headers(self.owner),'X-AgeCare-Client':'mobile'},json={'email':self.caregiver.email,'role':'caregiver'})
+        self.assertEqual(r.status_code,201)
+        code=r.json()['token'];self.assertRegex(code,r'^[0-9]{12}$')
+        self.assertEqual((await self.client.post('/api/v1/invitations/preview',headers=self.headers(self.other),json={'token':code})).status_code,400)
+        preview=await self.client.post('/api/v1/invitations/preview',headers=self.headers(self.caregiver),json={'token':code});self.assertEqual(preview.status_code,200)
+        accepted=await self.client.post('/api/v1/invitations/accept',headers=self.headers(self.caregiver),json={'token':code,'expected_patient_id':str(self.patient.id)})
+        self.assertEqual(accepted.status_code,200)
+        self.assertEqual((await self.client.post('/api/v1/invitations/accept',headers=self.headers(self.caregiver),json={'token':code})).status_code,400)
 
     async def test_invalid_expired_confirmation_and_resend_replaces_previous(self):
         async with self.sessions() as db:
