@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     nvidia_api_key: str = ""
     # Render Free bloquea los puertos SMTP habituales; correo vía HTTPS.
     email_enabled: bool = False
+    mobile_only_onboarding: bool = False
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
     app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"

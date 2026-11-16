@@ -42,7 +42,8 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         self.deliveries=[]
         async def delivery(user,url): self.deliveries.append((user.email,url)); return True
         self.mail_patch=patch('app.features.email_confirmation.send_confirmation_message',side_effect=delivery)
-        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com',app_public_url='https://agecare.example.com'))
+        self.mail_settings=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com',app_public_url='https://agecare.example.com',mobile_only_onboarding=False)
+        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=self.mail_settings)
         self.mail_patch.start(); self.settings_patch.start()
         self.client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://testserver")
         async with self.sessions() as db:
@@ -96,6 +97,25 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         ok=await self.client.post(endpoint,headers=own,json={'token':code});self.assertEqual(ok.status_code,200);self.assertEqual(ok.json()['user_id'],r.json()['user_id'])
         again=await self.client.post(endpoint,headers=own,json={'token':code});self.assertEqual(again.status_code,200);self.assertTrue(again.json()['already_verified'])
         me=await self.client.get('/api/v1/users/me',headers=own);self.assertTrue(me.json()['email_verified'])
+
+    async def test_mobile_only_serves_codes_without_client_header(self):
+        self.mail_settings.mobile_only_onboarding = True
+        response = await self.client.post('/api/v1/auth/register', json={
+            'full_name': 'Cuenta de prueba', 'email': 'retirement@example.com',
+            'password': 'Synthetic123!', 'profile_role': 'family',
+        })
+        self.assertEqual(response.status_code, 201)
+        self.assertRegex(self.deliveries[-1][1], r'^[0-9]{12}$')
+        with patch('app.features.circle_router.get_settings', return_value=self.mail_settings), patch('app.features.circle_router.send_invitation', return_value='sent') as send:
+            response = await self.client.post(
+                f'/api/v1/patients/{self.patient.id}/invitations',
+                headers=self.headers(self.owner),
+                json={'email': self.caregiver.email, 'role': 'caregiver'},
+            )
+        self.assertEqual(response.status_code, 201)
+        self.assertRegex(response.json()['token'], r'^[0-9]{12}$')
+        self.assertEqual(response.json()['invitation_url'], '')
+        self.assertEqual(send.await_args.args[-1], '')
 
     async def test_mobile_invitation_uses_numeric_code_and_preserves_email_binding(self):
         with patch('app.features.circle_router.send_invitation',return_value='sent'):

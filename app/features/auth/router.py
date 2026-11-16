@@ -16,7 +16,7 @@ from app.core.database import get_db
 from app.core.rate_limit import simple_rate_limit
 from app.features.auth.schemas import LoginRequest, LoginResponse, RegisterRequest, RegisterResponse
 from app.features.auth.service import login_user, register_user
-from app.features.email_confirmation import issue_confirmation
+from app.features.email_confirmation import is_mobile, issue_confirmation
 from app.models.enums import RoleType
 from app.features.auth.sessions import request_origin, set_cookie, clear_cookie, refresh as rotate_session, revoke, COOKIE
 from app.features.auth.sessions import session_metadata, supersede_previous, inspect_session, revoke_access, cookie_family, require_context
@@ -91,7 +91,7 @@ async def register(
         email_verified=user.email_verified,
     )
     try:
-        response.confirmation_status = await issue_confirmation(db, user, mobile=request.headers.get('X-AgeCare-Client') == 'mobile')
+        response.confirmation_status = await issue_confirmation(db, user, mobile=is_mobile(request))
     except Exception:
         # La cuenta ya quedó creada: no inducir reintentos de registro.
         await db.rollback()
