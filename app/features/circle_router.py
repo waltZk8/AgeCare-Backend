@@ -12,7 +12,7 @@ from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.core.rate_limit import simple_rate_limit
-from app.features.email_confirmation import token_digest
+from app.features.email_confirmation import is_mobile, token_digest
 from app.models.circle import CircleInvitation, CircleMessage, CircleAttachment
 from app.models.enums import RoleType
 from app.models.patient_member import PatientMember
@@ -73,14 +73,15 @@ async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:
         existing_member = await db.scalar(select(PatientMember.id).where(PatientMember.patient_id == patient_id, PatientMember.user_id == existing_user.id))
         if existing_member:
             raise AppError(409, 'ALREADY_MEMBER', 'Esta cuenta ya forma parte del círculo.')
-    token = f'{secrets.randbelow(10**12):012d}' if request.headers.get('X-AgeCare-Client') == 'mobile' else secrets.token_urlsafe(32)
+    token = f'{secrets.randbelow(10**12):012d}' if is_mobile(request) else secrets.token_urlsafe(32)
     expiry = datetime.now(timezone.utc) + timedelta(days=7)
     await db.execute(update(CircleInvitation).where(CircleInvitation.patient_id==patient_id,func.lower(CircleInvitation.email)==payload.email.casefold(),CircleInvitation.accepted_at.is_(None)).values(expires_at=datetime.now(timezone.utc)))
     invitation=CircleInvitation(patient_id=patient_id,created_by=user.id,email=payload.email,role=payload.role,token_hash=token_digest(token),expires_at=expiry)
     db.add(invitation)
     await db.commit()
     patient = await db.get(Patient, patient_id)
-    url = str(get_settings().app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
+    settings = get_settings()
+    url = '' if settings.mobile_only_onboarding else str(settings.app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
     delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, token, url)
     invitation.delivery_status=delivery
     invitation.last_sent_at=datetime.now(timezone.utc)
