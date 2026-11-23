@@ -127,11 +127,23 @@ class Settings(WearableSimulatorSettings):
         self.spike_api_base_url = str(url)
         return self
 
+    @field_validator("gemini_api_key", "gemini_model", mode="before")
+    @classmethod
+    def normalize_gemini_setting(cls, value):
+        if isinstance(value, SecretStr):
+            value = value.get_secret_value()
+        if not isinstance(value, str):
+            return value
+        value = value.strip()
+        if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+            return value[1:-1].strip()
+        return value
+
     @model_validator(mode="after")
     def validate_news_ingest(self):
         if self.news_ingest_enabled:
             missing = []
-            if not re.fullmatch(r"[A-Za-z0-9_-]{16,}", self.gemini_api_key.get_secret_value()):
+            if not re.fullmatch(r"[A-Za-z0-9._~-]{16,}", self.gemini_api_key.get_secret_value()):
                 missing.append("GEMINI_API_KEY válida")
             if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", self.gemini_model):
                 missing.append("GEMINI_MODEL (identificador simple)")

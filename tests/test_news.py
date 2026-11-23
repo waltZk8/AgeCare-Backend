@@ -293,6 +293,23 @@ class NewsTests(unittest.IsolatedAsyncioTestCase):
                       gemini_api_key="synthetic-gemini-secret", news_bridge_key=FIXTURE_KEY)
         return Settings(_env_file=None, **(values | overrides))
 
+    def test_ingest_stores_clean_gemini_credentials(self):
+        key = "fixture.key~12_3-456"
+        for raw in (key, key + " \r\n", f"'{key}'", SecretStr(f' "{key}" ')):
+            with self.subTest(raw=raw):
+                settings = self.ingest_settings(gemini_api_key=raw, gemini_model=' "gemini-fixture"\n')
+                self.assertEqual(settings.gemini_api_key.get_secret_value(), key)
+                self.assertEqual(settings.gemini_model, "gemini-fixture")
+
+    def test_ingest_rejects_invalid_keys_without_disclosing_them(self):
+        for key in ("", "abcde", "fixture internal space", "fixture@invalid-key", "'fixture-unmatched"):
+            with self.subTest(key=key):
+                with self.assertRaises(ValidationError) as failure:
+                    self.ingest_settings(gemini_api_key=key)
+                self.assertIn("GEMINI_API_KEY", str(failure.exception))
+                if key:
+                    self.assertNotIn(key, str(failure.exception))
+
     def gemini_transport(self, items, sources=None):
         if sources is None:
             sources = [item["source_url"] for item in items if isinstance(item, dict)]
