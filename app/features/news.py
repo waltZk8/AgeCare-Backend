@@ -1,4 +1,4 @@
-"""Positive news with mandatory editorial approval and offline source URL validation."""
+"""Positive news with editorial controls and offline source URL validation."""
 from datetime import datetime, timezone
 from hmac import compare_digest
 import re
@@ -25,7 +25,7 @@ router = APIRouter(tags=["news"])
 NewsStatus = Literal["draft", "approved", "published", "rejected"]
 Category = Literal["ciencia", "naturaleza", "cultura", "comunidad", "innovacion", "salud_bienestar", "otros"]
 LOCALE_PATTERN = r"^[a-z]{2,3}(-[a-z0-9]{2,8})*$"
-# Editorial heuristic only: human approval remains mandatory. Fold accents,
+# Editorial heuristic. Fold accents,
 # case and punctuation so simple typographic variations do not bypass it.
 _blocked = re.compile(
     r"\b(alarma\w*|aterrador\w*|terror\w*|catastrof\w*|panico|urgente|"
@@ -38,6 +38,13 @@ _blocked = re.compile(
     r"publicidad|patrocinad\w*|compra ahora|compre ahora|oferta\w*|"
     r"descuento\w*|promocion\w*|gratis)\b"
 )
+
+
+def editorial_blocked(value: str) -> bool:
+    folded = "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+                     if not unicodedata.combining(char))
+    folded = re.sub(r"[^a-z0-9]+", " ", folded)
+    return bool(_blocked.search(folded))
 
 
 class NewsInput(BaseModel):
@@ -76,10 +83,7 @@ class NewsInput(BaseModel):
     @field_validator("title", "summary")
     @classmethod
     def validate_editorial_text(cls, value):
-        folded = "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
-                         if not unicodedata.combining(char))
-        folded = re.sub(r"[^a-z0-9]+", " ", folded)
-        if _blocked.search(folded):
+        if editorial_blocked(value):
             raise ValueError("El contenido requiere revisión editorial: palabras bloqueadas")
         return value
 
@@ -153,8 +157,7 @@ async def create_item(payload: NewsInput, db: AsyncSession = Depends(get_db)):
     return {"id": item_id, "status": "draft"}
 
 
-@bridge.post("/items/{item_id}/status")
-async def change_status(item_id: UUID, payload: StatusInput, db: AsyncSession = Depends(get_db)):
+async def transition_status(db: AsyncSession, item_id: UUID, status: NewsStatus):
     # Conditional UPDATE is atomic under PostgreSQL READ COMMITTED: competing
     # requests recheck the current state after the other writer commits.
     result = await db.execute(text(
@@ -163,12 +166,17 @@ async def change_status(item_id: UUID, payload: StatusInput, db: AsyncSession = 
         "WHERE id=:id AND ((status='draft' AND :status IN ('approved','rejected')) "
         "OR (status='approved' AND :status IN ('published','rejected')) "
         "OR (status='published' AND :status='rejected')) RETURNING id"
-    ), dict(id=item_id, status=payload.status))
+    ), dict(id=item_id, status=status))
     if result.scalar_one_or_none() is None:
         exists = await db.scalar(text("SELECT id FROM news_items WHERE id=:id"), dict(id=item_id))
         if exists is None:
             raise not_found()
         raise AppError(409, "NEWS_INVALID_TRANSITION", "La transición no corresponde al estado actual de la noticia.")
+
+
+@bridge.post("/items/{item_id}/status")
+async def change_status(item_id: UUID, payload: StatusInput, db: AsyncSession = Depends(get_db)):
+    await transition_status(db, item_id, payload.status)
     await db.commit()
     return {"id": item_id, "status": payload.status}
 

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import AsyncSessionLocal
-from app.features.news import NewsInput, insert_draft
+from app.features.news import NewsInput, editorial_blocked, insert_draft, transition_status
 from app.integrations.gemini_client import classify
 from app.integrations.rss_client import fetch_feed
 
@@ -54,16 +54,22 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
     candidates = candidates[:15]
     if not candidates:
         return 0
+    original_count = len(candidates)
+    candidates = [item for item in candidates if not editorial_blocked(item["title"])
+                  and not editorial_blocked(item["description"])]
     numbered = [dict(index=i, title=item["title"], description=item["description"])
                 for i, item in enumerate(candidates)]
-    decisions = await classify(settings, numbered, transport)
+    decisions = await classify(settings, numbered, transport) if numbered else []
     indexed = [row for row in decisions if isinstance(row, dict) and type(row.get("index")) is int
                and 0 <= row["index"] < len(candidates)]
     frequency = Counter(row["index"] for row in indexed)
-    drafts = []
+    accepted = []
     for row in indexed:
         index = row["index"]
         if frequency[index] != 1 or row.get("include") is not True:
+            continue
+        positivity = row.get("positivity")
+        if type(positivity) is not int or not 1 <= positivity <= 5:
             continue
         item = candidates[index]
         try:
@@ -76,9 +82,10 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
                 continue
         except (ValueError, KeyError, OverflowError):
             continue
-        drafts.append(draft)
-    if not drafts:
-        return 0
+        accepted.append((draft, settings.news_auto_publish and positivity >= 4))
+
+    published = 0
+    created = 0
 
     async with db.begin():
         # Serialize quota checks across workers, after the external request.
@@ -87,12 +94,19 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
         else:
             await db.execute(text("BEGIN IMMEDIATE"))
         slots = min(count, await remaining(db, settings.news_ingest_daily_cap))
-        created = 0
-        for draft in drafts:
+        for draft, auto_publish in accepted:
             if created >= slots:
                 break
-            if await insert_draft(db, draft, "gemini") is not None:
-                created += 1
+            item_id = await insert_draft(db, draft, "gemini")
+            if item_id is None:
+                continue
+            if auto_publish:
+                await transition_status(db, item_id, "approved")
+                await transition_status(db, item_id, "published")
+                published += 1
+            created += 1
+    logger.info("Noticias publicadas=%d borradores=%d descartadas=%d",
+                published, created - published, original_count - len(accepted))
     return created
 
 

@@ -43,6 +43,7 @@ class Settings(WearableSimulatorSettings):
     admin_rate_limit_per_minute: int = Field(default=120, ge=1)
     news_bridge_key: SecretStr = SecretStr("")
     news_ingest_enabled: Annotated[bool, BeforeValidator(lambda value: value or False)] = False
+    news_auto_publish: Annotated[bool, BeforeValidator(lambda v: True if isinstance(v, str) and not v.strip() else v)] = True
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = ""
     news_rss_feeds: str = DEFAULT_NEWS_FEEDS

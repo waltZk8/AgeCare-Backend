@@ -11,6 +11,7 @@ from app.features.news import Category
 logger = logging.getLogger(__name__)
 _PROPERTIES = {
     "index": {"type": "integer"},
+    "positivity": {"type": "integer", "minimum": 1, "maximum": 5},
     "include": {"type": "boolean"},
     "title_es": {"type": "string", "maxLength": 160},
     "summary_es": {"type": "string", "maxLength": 300},
@@ -37,7 +38,10 @@ async def classify(settings: Settings, candidates: list[dict], transport=None) -
         "política, elecciones, polémicas, economía alarmista, enfermedades, epidemias, publicidad, "
         "curas milagrosas o consejos médicos. Descarta también cualquier noticia positiva mezclada "
         "con un hecho trágico. Traduce y resume fielmente en español cálido y sencillo para personas "
-        "mayores. Usa hasta 160 caracteres para title_es y 300 para summary_es."
+        "mayores. Usa únicamente información presente en el título y la descripción recibidos. "
+        "No inventes hechos ni añadas cifras o nombres nuevos. Puntúa positivity con un entero de 1 a 5: "
+        "1 es negativa, 3 es neutra, 4 es positiva y 5 es claramente alegre sin ningún hecho negativo. "
+        "Usa hasta 160 caracteres para title_es y 300 para summary_es."
     )
     try:
         async with httpx.AsyncClient(
