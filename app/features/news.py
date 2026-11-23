@@ -1,21 +1,20 @@
 """Positive news with mandatory editorial approval and offline source URL validation."""
 from datetime import datetime, timezone
 from hmac import compare_digest
-from ipaddress import ip_address
 import re
 from typing import Literal
 import unicodedata
-from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import DateTime, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
+from app.core.news_urls import canonical_source_url
 from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found, unauthorized
 from app.core.rate_limit import simple_rate_limit
@@ -26,7 +25,6 @@ router = APIRouter(tags=["news"])
 NewsStatus = Literal["draft", "approved", "published", "rejected"]
 Category = Literal["ciencia", "naturaleza", "cultura", "comunidad", "innovacion", "salud_bienestar", "otros"]
 LOCALE_PATTERN = r"^[a-z]{2,3}(-[a-z0-9]{2,8})*$"
-_url_adapter = TypeAdapter(HttpUrl)
 # Editorial heuristic only: human approval remains mandatory. Fold accents,
 # case and punctuation so simple typographic variations do not bypass it.
 _blocked = re.compile(
@@ -42,51 +40,24 @@ _blocked = re.compile(
 )
 
 
-def canonical_source_url(value: str) -> str:
-    """Normalize HTTPS host/default port/path and discard fragments, offline.
-
-    Query parameters are preserved: removing/reordering them could merge
-    different articles. Direct SQL writers must use this same canonicalizer.
-    This does NOT establish DNS reachability, source truth or SSRF safety for
-    a future fetcher, which must validate DNS and every redirect separately.
-    """
-    if any(ord(char) < 33 or ord(char) == 127 for char in value) or "\\" in value:
-        raise ValueError("URL no válida")
-    url = _url_adapter.validate_python(value)
-    if url.scheme != "https" or url.username is not None or url.password is not None or url.port != 443:
-        raise ValueError("Usa HTTPS sin credenciales y con puerto 443")
-    host = (url.host or "").strip("[]").rstrip(".").lower()
-    try:
-        address = ip_address(host)
-    except ValueError:
-        if ("." not in host or host == "localhost" or
-                host.endswith((".localhost", ".local", ".internal", ".test", ".invalid")) or
-                not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                        for label in host.split("."))):
-            raise ValueError("La URL debe identificar un host público")
-    else:
-        if not address.is_global or (getattr(address, "ipv4_mapped", None) is not None
-                                     and not address.ipv4_mapped.is_global):
-            raise ValueError("No se permiten direcciones IP internas o reservadas")
-        host = f"[{address.compressed}]" if address.version == 6 else str(address)
-    parts = urlsplit(str(url))
-    return urlunsplit(("https", host, parts.path or "/", parts.query, ""))
-
-
 class NewsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=160)
     summary: str = Field(min_length=1, max_length=300)
     source_name: str = Field(min_length=1, max_length=120)
     source_url: str = Field(min_length=1, max_length=2048)
+    image_url: str | None = Field(default=None, max_length=2048)
+    image_credit: str | None = Field(default=None, max_length=160)
     published_at: datetime
     category: Category
     locale: str = Field(default="es", min_length=2, max_length=35, pattern=LOCALE_PATTERN)
     is_test: bool = Field(default=False, strict=True)
 
-    @field_validator("source_url")
+    @field_validator("source_url", "image_url")
     @classmethod
     def validate_url(cls, value):
+        if value is None:
+            return None
         canonical = canonical_source_url(value)
         if len(canonical) > 2048:
             raise ValueError("URL demasiado larga")
@@ -124,6 +95,8 @@ class NewsOutput(BaseModel):
     summary: str
     source_name: str
     source_url: str
+    image_url: str | None = Field(default=None, max_length=2048)
+    image_credit: str | None = Field(default=None, max_length=160)
     published_at: datetime
     category: Category
 
@@ -147,7 +120,7 @@ async def news_feed(
     if user.profile_role not in (RoleType.ELDER, RoleType.FAMILY):
         raise forbidden("Tu perfil no permite acceder a las noticias.")
     rows = await db.execute(text(
-        "SELECT id,title,summary,source_name,source_url,published_at,category FROM news_items "
+        "SELECT id,title,summary,source_name,source_url,image_url,image_credit,published_at,category FROM news_items "
         "WHERE status='published' AND is_test=false AND locale=:locale "
         "ORDER BY published_at DESC,id DESC LIMIT :limit"
     ), dict(locale=locale, limit=limit))
@@ -163,8 +136,8 @@ async def insert_draft(db: AsyncSession, payload: NewsInput, provider: Literal["
     item_id = uuid4()
     result = await db.execute(text(
         "INSERT INTO news_items "
-        "(id,title,summary,source_name,source_url,published_at,category,locale,is_test,status,provider) "
-        "VALUES (:id,:title,:summary,:source_name,:source_url,:published_at,:category,:locale,:is_test,'draft',:provider) "
+        "(id,title,summary,source_name,source_url,image_url,image_credit,published_at,category,locale,is_test,status,provider) "
+        "VALUES (:id,:title,:summary,:source_name,:source_url,:image_url,:image_credit,:published_at,:category,:locale,:is_test,'draft',:provider) "
         "ON CONFLICT (source_url) DO NOTHING RETURNING id"
     ).bindparams(bindparam("published_at", type_=DateTime(timezone=True))),
         dict(id=item_id, provider=provider, **payload.model_dump()))
@@ -203,7 +176,7 @@ async def change_status(item_id: UUID, payload: StatusInput, db: AsyncSession = 
 @bridge.get("/items")
 async def bridge_items(status: NewsStatus = "draft", db: AsyncSession = Depends(get_db)):
     rows = await db.execute(text(
-        "SELECT id,title,summary,source_name,source_url,published_at,category,locale,status,is_test,"
+        "SELECT id,title,summary,source_name,source_url,image_url,image_credit,published_at,category,locale,status,is_test,"
         "provider,created_at,approved_at FROM news_items WHERE status=:status "
         "ORDER BY created_at DESC,id DESC LIMIT 50"
     ), dict(status=status))

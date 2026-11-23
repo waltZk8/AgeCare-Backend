@@ -1,26 +1,32 @@
-# Noticias positivas con Gemini
+# Noticias positivas de AgeCare
 
-El backend solicita noticias en español con Google Search y una respuesta JSON estructurada. Envía una instrucción editorial y el tamaño del lote. La petición se construye sin datos de pacientes, cuentas ni conversaciones. Cada noticia debe pasar las mismas reglas de fecha, contenido y URL HTTPS que la curación manual. Además, la URL canónica debe coincidir con una fuente devuelta en los metadatos de búsqueda. El backend no abre los enlaces.
+AgeCare lee las publicaciones recientes de Good News Network y The Optimist Daily mediante RSS, una lista de artículos que mantiene cada medio. Selecciona artículos de los últimos 14 días con fecha y enlace al mismo sitio. De cada candidato envía a Gemini únicamente un número, el título y una breve descripción pública. Gemini filtra, traduce y resume en español para personas mayores. El enlace, el medio, la fecha y la foto proceden del RSS. Una fuente caída permite continuar con las demás.
 
-Los registros se guardan en `news_items` con `provider=gemini` y `status=draft`. La restricción única de URL también evita duplicados con la curación manual. El tope cuenta las noticias creadas por Gemini desde las 00:00 UTC, incluso después de su aprobación, rechazo o publicación.
+Cada noticia seleccionada queda como borrador. Una persona debe revisar el artículo original, la fidelidad de la traducción y el tono antes de publicarlo. Si hay una foto, comprueba el crédito y los permisos de uso.
 
-## Configuración en Render
+## Activación en Render
 
-| Variable | Dónde ponerla | Predeterminado | Valor para activar |
-|---|---|---|---|
-| `NEWS_INGEST_ENABLED` | Servicio backend → Environment | `false` (vacío también apaga) | `true` |
-| `GEMINI_API_KEY` | Servicio backend → Environment | Vacía | Clave secreta de Gemini con acceso al modelo y a Google Search |
-| `GEMINI_MODEL` | Servicio backend → Environment | Vacío | Identificador habilitado que combine Search con salida estructurada, por ejemplo `gemini-3.8-flash` si está disponible en la cuenta |
-| `NEWS_INGEST_INTERVAL_HOURS` | Servicio backend → Environment | `12` | Opcional. Entero ≥ 1 |
-| `NEWS_INGEST_BATCH_SIZE` | Servicio backend → Environment | `5` | Opcional. Entero entre 1 y 50 |
-| `NEWS_INGEST_DAILY_CAP` | Servicio backend → Environment | `10` | Opcional. Entero ≥ 1 |
+Aplica primero la migración `news_images_20261128` en la base del backend. En el panel de Render selecciona el servicio del backend, abre **Environment**, agrega las variables y elige **Save and deploy** cuando estés listo para activarlas. Guarda las claves en ese servicio. [Variables de entorno en Render](https://render.com/docs/configure-environment-variables)
 
-Configura las tres primeras variables, mantén `DB_ECHO=false` y aplica los cambios al servicio. El arranque valida el formato de la clave y del modelo localmente. Google comprueba credenciales, permisos y disponibilidad durante la petición. La compatibilidad depende del modelo. [Documentación de Google sobre salida estructurada con herramientas](https://ai.google.dev/gemini-api/docs/structured-output#tools)
+| Variable | Valor o finalidad |
+|---|---|
+| `NEWS_INGEST_ENABLED` | Usa `true` para activar. Por defecto está apagada. |
+| `GEMINI_API_KEY` | Clave del proyecto de Google AI Studio con acceso al nivel gratuito. |
+| `GEMINI_MODEL` | Identificador de un modelo disponible en el nivel gratuito de tu proyecto que admita salida JSON estructurada. |
+| `NEWS_BRIDGE_KEY` | Clave administrativa de al menos 32 caracteres para revisar y publicar borradores. |
+| `NEWS_RSS_FEEDS` | Opcional. Hasta diez direcciones HTTPS públicas separadas por comas. Vacía o ausente usa `https://www.goodnewsnetwork.org/feed/` y `https://www.optimistdaily.com/feed/`. |
+| `NEWS_INGEST_INTERVAL_HOURS` | Horas entre ciclos de cada proceso activo. Por defecto 12, mínimo 1. |
+| `NEWS_INGEST_BATCH_SIZE` | Máximo de borradores por ciclo. Por defecto 5, configurable de 1 a 50. Se evalúan hasta 15 candidatos por ciclo. |
+| `NEWS_INGEST_DAILY_CAP` | Máximo de borradores automáticos desde las 00:00 UTC. Por defecto 10, mínimo 1. |
 
-Cada proceso inicia un ciclo en segundo plano al arrancar y espera el intervalo configurado después de cada ciclo. El proceso debe estar activo para ejecutar la tarea. Varias réplicas pueden solicitar propuestas simultáneamente y generar cargos. El bloqueo transaccional en PostgreSQL protege el tope de inserciones compartido. El tope limita borradores, no solicitudes facturables.
+Si cambias las fuentes, usa la dirección final del feed. AgeCare acepta RSS o Atom en XML UTF-8 sin compresión, hasta 1 MiB por fuente. Omite redirecciones y exige que cada enlace de artículo tenga el mismo nombre de host que el feed (incluido `www`, cuando corresponda).
 
-## Ejecución y revisión editorial
+Mantén `DB_ECHO=false`. Para usar los límites predeterminados, omite las variables numéricas. AgeCare omite los enlaces ya guardados y agrupa hasta 15 candidatos en una petición sin Google Search. Los descartes editoriales pueden volver a evaluarse en ciclos posteriores. Varias réplicas pueden consumir cuota simultáneamente. Google aplica límites por proyecto y modelo, por ejemplo de solicitudes y tokens por minuto. Consulta la cuota efectiva de tu proyecto en AI Studio. Si se agota, ese ciclo puede crear cero borradores. [Límites oficiales de Gemini](https://ai.google.dev/gemini-api/docs/rate-limits)
 
-1. Para disparar un ciclo, envía `POST /api/v1/admin/news/ingest` sin cuerpo. Usa la cabecera existente `X-Agecare-News-Key` con el secreto administrativo `NEWS_BRIDGE_KEY` del backend (mínimo 32 caracteres). Una respuesta como `{"created": 2}` cuenta los borradores guardados. Cero puede indicar función apagada, cupo agotado, duplicados, candidatos descartados o fallo del proveedor. Ante errores del proveedor se registra un aviso fijo sin clave ni cuerpo.
-2. Consulta los borradores en `GET /api/v1/news/bridge/items?status=draft` con la misma cabecera. Contrasta título, resumen, fecha y atribución con el artículo original. La IA puede inventar datos o vincular una fuente que trata otro tema. Un enlace de búsqueda puede redirigir y dos enlaces diferentes pueden referirse al mismo artículo. Rechaza las propuestas que no puedas verificar.
-3. Para aprobar, envía `{"status":"approved"}` a `POST /api/v1/news/bridge/items/{id}/status`. La publicación requiere una segunda petición explícita con `{"status":"published"}`. Solo entonces la noticia puede aparecer en el feed.
+## Revisión y publicación
+
+Usa la cabecera administrativa `X-Agecare-News-Key` con el valor de `NEWS_BRIDGE_KEY` en estas operaciones.
+
+1. Espera el ciclo automático o inicia uno con `POST /api/v1/admin/news/ingest`. El número `created` indica cuántos borradores se guardaron.
+2. Abre la lista con `GET /api/v1/news/bridge/items?status=draft`. Comprueba el título y el resumen contra el original. Si la noticia o la imagen generan dudas, envía `{"status":"rejected"}` a `POST /api/v1/news/bridge/items/{id}/status`, sustituyendo `{id}` por el identificador del borrador.
+3. Para aprobar una noticia revisada, envía `{"status":"approved"}` a esa misma dirección. Para hacerla visible en la aplicación, envía después `{"status":"published"}`. El feed de las familias y personas mayores muestra las noticias publicadas en su idioma.

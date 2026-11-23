@@ -17,6 +17,10 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.news_urls import canonical_source_url
+
+DEFAULT_NEWS_FEEDS = "https://www.goodnewsnetwork.org/feed/,https://www.optimistdaily.com/feed/"
+
 
 class WearableSimulatorSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -41,6 +45,7 @@ class Settings(WearableSimulatorSettings):
     news_ingest_enabled: Annotated[bool, BeforeValidator(lambda value: value or False)] = False
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = ""
+    news_rss_feeds: str = DEFAULT_NEWS_FEEDS
     news_ingest_interval_hours: int = Field(default=12, ge=1)
     news_ingest_batch_size: int = Field(default=5, ge=1, le=50)
     news_ingest_daily_cap: int = Field(default=10, ge=1)
@@ -126,6 +131,20 @@ class Settings(WearableSimulatorSettings):
             }], hide_input=True)
         self.spike_api_base_url = str(url)
         return self
+
+    @field_validator("news_rss_feeds")
+    @classmethod
+    def validate_rss_feeds(cls, value: str) -> str:
+        feeds = (value.strip() or DEFAULT_NEWS_FEEDS).split(",")
+        try:
+            if len(feeds) > 10:
+                raise ValueError
+            return ",".join(dict.fromkeys(canonical_source_url(feed.strip()) for feed in feeds))
+        except ValueError:
+            raise ValidationError.from_exception_data("Settings", [{
+                "type": "value_error", "loc": (), "input": None,
+                "ctx": {"error": ValueError("NEWS_RSS_FEEDS requiere hasta 10 fuentes HTTPS públicas")},
+            }], hide_input=True) from None
 
     @field_validator("gemini_api_key", "gemini_model", mode="before")
     @classmethod
