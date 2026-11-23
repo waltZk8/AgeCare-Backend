@@ -39,7 +39,7 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 def is_mobile(request: Request) -> bool:
-    return get_settings().mobile_only_onboarding or request.headers.get('X-AgeCare-Client') == 'mobile'
+    return request.headers.get('X-AgeCare-Client') == 'mobile'
 
 
 def confirmation_email(name: str, token: str, origin: str) -> tuple[str, str]:

@@ -16,6 +16,7 @@ class CircleInvitation(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    declined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delivery_status: Mapped[str] = mapped_column(String(24),default="unknown",server_default="unknown")
     last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

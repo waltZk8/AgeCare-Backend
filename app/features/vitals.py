@@ -1,6 +1,5 @@
 """Adaptador de ingesta del prototipo. La procedencia simulada nunca se oculta."""
 
-import os
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -9,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
+from app.core.config import WearableSimulatorSettings
 from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden
 from app.core.rate_limit import simple_rate_limit
@@ -76,7 +76,7 @@ async def ingest(
     membership = await member(db, patient_id, user)
     if membership.role not in (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER):
         raise forbidden()
-    if os.getenv("WEARABLE_SIMULATOR_ENABLED", "false").lower() != "true":
+    if not WearableSimulatorSettings().wearable_simulator_enabled:
         raise AppError(
             409,
             "SIMULATOR_DISABLED",
@@ -88,7 +88,7 @@ async def ingest(
     count = await db.scalar(
         select(func.count())
         .select_from(VitalReading)
-        .where(VitalReading.patient_id == patient_id)
+        .where(VitalReading.patient_id == patient_id, VitalReading.source == "simulator")
     )
     inserted = 0
     for r in payload.readings:
@@ -100,7 +100,8 @@ async def ingest(
         )
         if existing:
             if (
-                existing.type != r.type
+                existing.source != "simulator"
+                or existing.type != r.type
                 or existing.value != r.value
                 or utc(existing.measured_at) != r.measured_at.astimezone(UTC)
             ):
@@ -172,8 +173,7 @@ async def latest(
     response.headers["Cache-Control"] = "private, no-store"
     return {
         "items": items,
-        "can_simulate": os.getenv("WEARABLE_SIMULATOR_ENABLED", "false").lower()
-        == "true"
+        "can_simulate": WearableSimulatorSettings().wearable_simulator_enabled
         and membership.role in (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER),
         "spike_connected": False,
         "wellbeing_status": None,

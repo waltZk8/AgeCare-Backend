@@ -3,10 +3,11 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, or_, func
+from sqlalchemy import select, or_, func, text
 from sqlalchemy.exc import IntegrityError
 from app.api.deps import get_current_user
 from app.core.database import get_db
+from app.core.config import get_settings
 from app.core.capabilities import capabilities
 from app.core.exceptions import not_found
 from app.models.enums import RoleType
@@ -46,6 +47,13 @@ async def feed(db,user):
         for row in messages:add('inquiry:'+str(row.id),'Nueva respuesta en tus consultas','marketplace',row.created_at)
     invitations=await db.scalars(select(CircleInvitation).join(Patient,Patient.id==CircleInvitation.patient_id).where(Patient.archived_at.is_(None),func.lower(CircleInvitation.email)==user.email.casefold(),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at>now).limit(10))
     for row in invitations:add('invitation:'+str(row.id),'Tienes una invitación: abre el enlace recibido','account',row.expires_at-timedelta(days=7))
+    if len(get_settings().support_bridge_key.get_secret_value()) >= 32:
+        replies = await db.execute(
+            text("SELECT id,replied_at FROM support_tickets WHERE user_id=:user_id AND replied_at>=:since ORDER BY replied_at DESC LIMIT 20"),
+            {"user_id": user.id, "since": since},
+        )
+        for ticket_id, replied_at in replies:
+            add(f"support:{ticket_id}", "Tienes una respuesta de soporte", "support", replied_at)
     items.sort(key=lambda item:(item['created_at'],item['key']),reverse=True)
     items=items[:100]
     keys=[row['key'] for row in items]

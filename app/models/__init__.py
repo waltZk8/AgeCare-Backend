@@ -27,3 +27,7 @@ __all__ = ["User", "Patient", "PatientMember"]
 from app.models.medication import Medication, ScheduledDose  # noqa: F401
 
 from app.models.vital import VitalReading  # noqa: F401
+
+from app.models.content_report import ContentReport  # noqa: F401
+from app.models.elder_pairing import ElderDevicePairing, ElderPairing  # noqa: F401
+from app.models.console_feed import ConsoleFeedCursor, ConsoleFeedItem  # noqa: F401

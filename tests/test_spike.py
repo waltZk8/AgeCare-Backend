@@ -1,0 +1,506 @@
+"""Pruebas HTTP con datos ficticios. Spike siempre se reemplaza por MockTransport."""
+
+import hmac
+import json
+import logging
+import os
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+import jwt
+import pytest
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import JSON, event, func, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.config import Settings
+from app.core.database import Base, get_db
+from app.core.rate_limit import _hits
+from app.core.security import create_access_token
+from app.features import spike_integration
+from app.core.exceptions import AppError
+from app.features.spike_client import AUTH_PATH, TIMESERIES_PATH, WEBHOOK_MAX_BYTES, SpikeClient
+from app.main import app
+from app.models.enums import RoleType
+from app.models.patient import Patient
+from app.models.patient_member import PatientMember
+from app.models.spike import HealthConsent, ProviderEvent, WearableConnection
+from app.models.user import User
+from app.models.vital import VitalReading
+
+WEBHOOK = "/api/v1/integrations/spike/webhook"
+POSTGRES_DSN = os.getenv("SPIKE_TEST_POSTGRES_DSN")
+NOW = timezone.utc
+CLIENT = httpx.AsyncClient
+FIXTURE = {
+    "_env_file": None,
+    "database_url": "postgresql+asyncpg://fixture:fixture@127.0.0.1:1/fixture",
+    "jwt_secret": "test-only-jwt-secret-for-spike-suite",
+    "spike_enabled": True,
+    "spike_app_id": 9000,
+    "spike_api_key": "fixture-hmac-secret-not-real",
+    "spike_webhook_secret": "fixture-webhook-secret-not-real-at-least-32",
+    "spike_api_base_url": "https://spike.example.test/v3",
+    "consent_policy_version": "fixture-policy-v1",
+}
+
+
+def configuration(**overrides):
+    return Settings(**(FIXTURE | overrides))
+
+
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"spike_app_id": ""}, "SPIKE_APP_ID"),
+        ({"spike_api_key": "fixture-short"}, "SPIKE_API_KEY"),
+        ({"spike_webhook_secret": "fixture-short"}, "SPIKE_WEBHOOK_SECRET"),
+        ({"spike_api_base_url": "http://example.test/v3"}, "SPIKE_API_BASE_URL"),
+        ({"spike_api_base_url": "https://user:placeholder@example.test"}, "SPIKE_API_BASE_URL"),
+        ({"spike_api_base_url": ""}, "SPIKE_API_BASE_URL"),
+        ({"db_echo": True}, "DB_ECHO"),
+    ],
+)
+def test_spike_rejects_invalid_configuration(changes, field):
+    with pytest.raises(ValidationError, match=field) as caught:
+        configuration(**changes)
+    assert "fixture-short" not in str(caught.value)
+    assert "placeholder" not in str(caught.value)
+    assert FIXTURE["jwt_secret"] not in str(caught.value)
+    assert FIXTURE["spike_api_key"] not in str(caught.value)
+
+
+def test_empty_template_leaves_wearables_disabled(monkeypatch):
+    for key in FIXTURE:
+        if key.startswith(("spike", "consent")):
+            monkeypatch.setenv(key.upper(), "")
+    monkeypatch.setenv("WEARABLE_SIMULATOR_ENABLED", "")
+    settings = Settings(_env_file=None, database_url=FIXTURE["database_url"], jwt_secret=FIXTURE["jwt_secret"])
+    assert not settings.spike_enabled
+    assert not settings.wearable_simulator_enabled
+    assert settings.spike_app_id is None
+    assert settings.consent_policy_version == ""
+    assert isinstance(configuration().spike_api_key, SecretStr)
+
+
+@pytest.mark.parametrize(
+    ("metric", "unit", "value", "agecare_unit", "accepted"),
+    [
+        ("spo2", "percentage", 98, "%", True),
+        ("spo2", "percentage", 101, "%", False),
+        ("spo2", "count", 98, "%", False),
+        ("steps", "count", 25, "pasos", True),
+        ("steps", "count", 25.5, "pasos", False),
+    ],
+)
+def test_spike_series_validates_units_and_ranges(metric, unit, value, agecare_unit, accepted):
+    at = datetime.now(NOW)
+    data = {
+        "metric": metric, "from_timestamp": at.isoformat(),
+        "unit": unit, "offsets": [0], "durations": [0], "values": [value],
+    }
+    args = (data, metric, "garmin", at, at + timedelta(milliseconds=1))
+    if accepted:
+        samples = SpikeClient._normalize_series(*args)
+        assert len(samples) == 1
+        assert samples[0].unit == agecare_unit
+    else:
+        with pytest.raises(AppError):
+            SpikeClient._normalize_series(*args)
+
+
+def test_spike_accepts_empty_series_but_rejects_missing_alignment():
+    at = datetime.now(NOW)
+    data = {"metric": "heartrate", "offsets": None, "durations": None, "values": None}
+    assert SpikeClient._normalize_series(data, "heartrate", "garmin", at, at) == []
+    with pytest.raises(AppError):
+        SpikeClient._normalize_series(data | {"values": [80]}, "heartrate", "garmin", at, at)
+
+
+class SpikeTests(unittest.IsolatedAsyncioTestCase):
+    @pytest.fixture(autouse=True)
+    def capture(self, caplog):
+        self.caplog = caplog
+
+    async def asyncSetUp(self):
+        _hits.clear()
+        self.addCleanup(_hits.clear)
+        self.settings = configuration()
+        self.outbound = []
+        self.sample_value = 83.12563
+        self.sample_unit = "bpm"
+        self.send_expiry = True
+        self.token_subject = None
+        self.webhook_event = None
+        self.series_status = 200
+        if POSTGRES_DSN:
+            url = make_url(POSTGRES_DSN)
+            assert url.drivername == "postgresql+asyncpg" and url.host == "127.0.0.1"
+            assert url.database and url.database.startswith("agecare_spike_")
+            assert url.port and not url.query
+            self.engine = create_async_engine(url, connect_args={"ssl": False})
+            self.addAsyncCleanup(self.engine.dispose)
+            async with self.engine.connect() as db:
+                version = int(await db.scalar(text("SHOW server_version_num")))
+                assert 160000 <= version < 170000
+                assert await db.scalar(text("SELECT version_num FROM alembic_version")) == "spike_20261121"
+        else:
+            self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+            self.addAsyncCleanup(self.engine.dispose)
+
+            @event.listens_for(self.engine.sync_engine, "connect")
+            def enable_foreign_keys(connection, _):
+                connection.execute("PRAGMA foreign_keys=ON")
+
+            original = {key: Patient.__table__.c[key].type for key in ("conditions", "extra")}
+            self.addCleanup(self.restore_types, original)
+            for key in original:
+                Patient.__table__.c[key].type = JSON()
+            async with self.engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+
+        async def database():
+            async with self.sessions() as db:
+                yield db
+
+        overrides = dict(app.dependency_overrides)
+        self.addCleanup(self.restore_overrides, overrides)
+        app.dependency_overrides[get_db] = database
+        self.enterContext(patch.object(spike_integration, "get_settings", side_effect=lambda: self.settings))
+        self.enterContext(patch.object(spike_integration.httpx, "AsyncClient", side_effect=self.spike_http))
+        self.client = CLIENT(transport=httpx.ASGITransport(app=app), base_url="http://agecare.test")
+        self.addAsyncCleanup(self.client.aclose)
+
+        async with self.sessions() as db:
+            self.users = {}
+            for name, role in (("owner", RoleType.FAMILY), ("family", RoleType.FAMILY), ("doctor", RoleType.DOCTOR)):
+                user = User(
+                    id=uuid4(), full_name="Cuenta ficticia",
+                    email=f"{uuid4().hex}@example.test", password_hash="fixture-only",
+                    email_verified=True, profile_role=role,
+                )
+                self.users[name] = user
+                db.add(user)
+            self.patient = Patient(id=uuid4(), full_name="Persona ficticia", birth_date=date(1950, 1, 1))
+            self.other_patient = Patient(id=uuid4(), full_name="Otra persona ficticia", birth_date=date(1951, 1, 1))
+            db.add_all([self.patient, self.other_patient])
+            await db.flush()
+            for name, user in self.users.items():
+                db.add(PatientMember(
+                    patient_id=self.patient.id, user_id=user.id, role=user.profile_role,
+                    is_owner=name in ("owner", "doctor"),
+                ))
+            db.add(PatientMember(
+                patient_id=self.other_patient.id, user_id=self.users["family"].id,
+                role=RoleType.FAMILY, is_owner=True,
+            ))
+            await db.commit()
+        self.path = f"/api/v1/patients/{self.patient.id}/wearable"
+
+    def restore_types(self, original):
+        for key, value in original.items():
+            Patient.__table__.c[key].type = value
+
+    def restore_overrides(self, overrides):
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(overrides)
+
+    def spike_http(self, **kwargs):
+        return CLIENT(transport=httpx.MockTransport(self.mock_spike), **kwargs)
+
+    def mock_spike(self, request):
+        self.outbound.append(request)
+        assert request.url.host == "spike.example.test"
+        if request.url.path.endswith("/" + AUTH_PATH):
+            payload = json.loads(request.content)
+            subject = payload["application_user_id"]
+            expected = hmac.digest(FIXTURE["spike_api_key"].encode(), subject.encode(), "sha256").hex()
+            assert payload == {"application_id": 9000, "application_user_id": subject, "signature": expected}
+            claims = {"sub": self.token_subject or subject}
+            if self.send_expiry:
+                claims["exp"] = int(datetime.now(NOW).timestamp()) + 120
+            return httpx.Response(200, json={"access_token": jwt.encode(claims, FIXTURE["jwt_secret"])})
+        assert request.url.path.endswith("/" + TIMESERIES_PATH)
+        assert request.headers["Authorization"].startswith("Bearer ")
+        assert request.url.params["providers"] == "garmin"
+        assert request.url.params["metric"] == "heartrate"
+        return httpx.Response(self.series_status, json={
+            "metric": "heartrate", "start_at": self.webhook_event["earliest_record_start_at"],
+            "offsets": [0], "durations": [0], "values": [self.sample_value],
+            "providers": ["garmin"], "unit": self.sample_unit,
+        })
+
+    def headers(self, user="owner"):
+        return {"Authorization": "Bearer " + create_access_token(self.users[user].id)}
+
+    def payload(self, provider_user_id, event_type="record_change", **overrides):
+        now = datetime.now(NOW)
+        return {
+            "event_id": uuid4().hex, "application_user_id": provider_user_id,
+            "timestamp": now.isoformat(), "event_type": event_type, "provider_slug": "garmin",
+            "metrics": ["heartrate"], "earliest_record_start_at": now.isoformat(),
+            "latest_record_end_at": now.isoformat(),
+        } | overrides
+
+    def signature(self, raw):
+        return hmac.digest(FIXTURE["spike_webhook_secret"].encode(), raw, "sha256").hex()
+
+    async def webhook(self, payload, **kwargs):
+        self.webhook_event = payload
+        raw = json.dumps([payload], **kwargs).encode()
+        return await self.client.post(WEBHOOK, content=raw, headers={"X-Body-Signature": self.signature(raw)})
+
+    async def begin(self, *, activate=True):
+        consent = await self.client.post(self.path + "/consent", headers=self.headers())
+        self.assertEqual(consent.status_code, 200, consent.text)
+        linked = await self.client.post(self.path, headers=self.headers())
+        self.assertEqual(linked.json(), {"status": "pending"})
+        async with self.sessions() as db:
+            row = await db.scalar(select(WearableConnection).where(WearableConnection.patient_id == self.patient.id))
+        if activate:
+            response = await self.webhook(self.payload(row.provider_user_id, "provider_integration_created"))
+            self.assertEqual(response.status_code, 200, response.text)
+        return row
+
+    async def counts(self):
+        async with self.sessions() as db:
+            events = await db.scalar(select(func.count()).select_from(ProviderEvent))
+            readings = await db.scalar(
+                select(func.count()).select_from(VitalReading).where(VitalReading.patient_id == self.patient.id)
+            )
+            return events, readings
+
+    async def test_empty_policy_blocks_grant(self):
+        self.settings = configuration(consent_policy_version="")
+        response = await self.client.post(self.path + "/consent", headers=self.headers())
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "CONSENT_POLICY_NOT_CONFIGURED")
+
+    async def test_consent_required_and_repeated_grant_and_link(self):
+        response = await self.client.post(self.path, headers=self.headers())
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "CONSENT_REQUIRED")
+        await self.begin(activate=False)
+        self.assertEqual((await self.client.post(self.path + "/consent", headers=self.headers())).status_code, 200)
+        self.assertEqual((await self.client.post(self.path, headers=self.headers())).json(), {"status": "pending"})
+        async with self.sessions() as db:
+            for model in (HealthConsent, WearableConnection):
+                count = await db.scalar(select(func.count()).select_from(model).where(model.patient_id == self.patient.id))
+                self.assertEqual(count, 1)
+
+    async def test_disabled_routes_do_not_open_db_or_require_auth(self):
+        self.settings = configuration(spike_enabled=False)
+
+        async def unexpected_db():
+            self.fail("La ruta Spike deshabilitada abrió una sesión")
+
+        app.dependency_overrides[get_db] = unexpected_db
+        for method, path in [
+            ("POST", self.path), ("POST", self.path + "/consent"),
+            ("DELETE", self.path + "/consent"), ("GET", self.path + "/status"),
+            ("POST", self.path + "/spike-session"), ("POST", WEBHOOK),
+        ]:
+            response = await self.client.request(method, path)
+            self.assertEqual(response.status_code, 404, response.text)
+            self.assertEqual(response.json()["error"]["code"], "PROVIDER_DISABLED")
+
+    async def test_membership_and_role_against_idor(self):
+        other = self.path.replace(str(self.patient.id), str(self.other_patient.id))
+        for method, suffix in [
+            ("POST", ""), ("POST", "/consent"), ("DELETE", "/consent"),
+            ("GET", "/status"), ("POST", "/spike-session"),
+        ]:
+            for path, user in ((other, "owner"), (self.path, "family"), (self.path, "doctor")):
+                response = await self.client.request(method, path + suffix, headers=self.headers(user))
+                self.assertEqual(response.status_code, 403, response.text)
+            response = await self.client.request(method, self.path + suffix)
+            self.assertEqual(response.status_code, 401, response.text)
+        self.assertEqual(self.outbound, [])
+
+    async def test_signature_invalid_or_absent_or_secret_unconfigured(self):
+        raw = b"[]"
+
+        async def unexpected_db():
+            self.fail("El webhook rechazado abrió una sesión")
+
+        app.dependency_overrides[get_db] = unexpected_db
+        for supplied in ("", "0" * 64, "é" * 64, self.signature(b"[ ]")):
+            headers = {"X-Body-Signature": supplied} if supplied and supplied.isascii() else {}
+            response = await self.client.post(WEBHOOK, content=raw, headers=headers)
+            self.assertEqual(response.status_code, 401, response.text)
+        self.settings = configuration().model_copy(update={"spike_webhook_secret": SecretStr("")})
+        response = await self.client.post(WEBHOOK, content=raw, headers={"X-Body-Signature": self.signature(raw)})
+        self.assertEqual(response.status_code, 401)
+
+    async def test_oversized_stream_without_length(self):
+        async def stream():
+            yield b"a" * WEBHOOK_MAX_BYTES
+            yield b"b"
+
+        response = await self.client.post(
+            WEBHOOK, content=stream(), headers={"X-Body-Signature": "0" * 64},
+        )
+        self.assertEqual(response.status_code, 413)
+
+    async def test_signed_invalid_payload_rejected_without_database(self):
+        async def unexpected_db():
+            self.fail("El evento inválido abrió una sesión")
+
+        app.dependency_overrides[get_db] = unexpected_db
+        for raw in (
+            b'{"invalid":true}', b"broken json",
+            json.dumps([self.payload(str(uuid4()), timestamp=12345)]).encode(),
+            json.dumps([self.payload(str(uuid4()), latest_record_end_at=None)]).encode(),
+        ):
+            result = await self.client.post(WEBHOOK, content=raw, headers={"X-Body-Signature": self.signature(raw)})
+            self.assertEqual(result.status_code, 422, result.text)
+            self.assertEqual(result.json()["error"]["code"], "PROVIDER_EVENT_INVALID")
+
+    async def test_signed_duplicate_and_simulator_coexist(self):
+        row = await self.begin()
+        notification = self.payload(row.provider_user_id)
+        response = await self.webhook(notification, indent=2)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = await self.webhook(notification, sort_keys=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.outbound), 2)
+        self.assertEqual((await self.counts())[1], 1)
+        # Otra notificación puede incluir la misma muestra.
+        second = notification | {"event_id": uuid4().hex}
+        self.assertEqual((await self.webhook(second)).status_code, 200)
+        self.assertEqual((await self.counts())[1], 1)
+        vitals_path = self.path.removesuffix("/wearable") + "/vitals"
+        batch = {"source": "simulator", "readings": [{
+            "client_id": str(uuid4()), "type": "heart_rate", "value": 70,
+            "measured_at": notification["earliest_record_start_at"],
+        }]}
+        with patch.dict(os.environ, {"WEARABLE_SIMULATOR_ENABLED": "true"}):
+            simulator = await self.client.post(vitals_path + "/batch", json=batch, headers=self.headers())
+        self.assertEqual(simulator.status_code, 200, simulator.text)
+        result = await self.client.get(vitals_path, headers=self.headers())
+        self.assertEqual({reading["source"] for reading in result.json()["items"]}, {"simulator", "wearable"})
+        self.assertTrue(all(not reading["clinical_verified"] for reading in result.json()["items"]))
+        async with self.sessions() as db:
+            saved = await db.scalar(select(VitalReading).where(
+                VitalReading.patient_id == self.patient.id, VitalReading.source == "wearable",
+            ))
+            self.assertEqual((saved.provider, saved.author_id), ("spike", self.users["owner"].id))
+        status = await self.client.get(self.path + "/status", headers=self.headers())
+        self.assertEqual(status.json()["status"], "active")
+        self.assertIsNotNone(status.json()["last_sync_at"])
+
+    async def test_webhook_without_event_id_deduplicates(self):
+        row = await self.begin()
+        notification = self.payload(row.provider_user_id)
+        del notification["event_id"]
+        self.assertEqual((await self.webhook(notification)).status_code, 200)
+        self.assertEqual((await self.webhook(notification, indent=2)).status_code, 200)
+        self.assertEqual(len(self.outbound), 2)
+
+    async def test_unknown_pending_and_provider_revoked_are_ignored(self):
+        row = await self.begin(activate=False)
+        self.assertEqual((await self.webhook(self.payload(str(uuid4())))).status_code, 200)
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id, "provider_integration_created"))).status_code, 200)
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id, "provider_integration_deleted"))).status_code, 200)
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        self.assertEqual(self.outbound, [])
+        result = await self.client.get(self.path + "/status", headers=self.headers())
+        self.assertEqual(result.json()["status"], "revoked")
+
+    async def test_consent_revoked_stops_ingestion_even_after_regrant(self):
+        row = await self.begin()
+        for _ in range(2):
+            result = await self.client.delete(self.path + "/consent", headers=self.headers())
+            self.assertEqual(result.status_code, 204, result.text)
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        session = await self.client.post(self.path + "/spike-session", headers=self.headers())
+        self.assertEqual(session.json()["error"]["code"], "CONSENT_REQUIRED")
+        await self.client.post(self.path + "/consent", headers=self.headers())
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        self.assertEqual(self.outbound, [])
+        self.assertEqual((await self.counts())[1], 0)
+
+    async def test_policy_change_requires_explicit_regrant(self):
+        row = await self.begin()
+        self.settings = configuration(consent_policy_version="fixture-policy-v2")
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        self.assertEqual(self.outbound, [])
+        result = await self.client.post(self.path, headers=self.headers())
+        self.assertEqual(result.json()["error"]["code"], "CONSENT_REQUIRED")
+        await self.begin_new_policy(row)
+
+    async def begin_new_policy(self, row):
+        self.assertEqual((await self.client.post(self.path + "/consent", headers=self.headers())).status_code, 200)
+        self.assertEqual((await self.client.post(self.path, headers=self.headers())).json()["status"], "pending")
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(WearableConnection, row.id)).status, "revoked")
+
+    async def test_session_returns_only_token_and_refuses_persistent_or_wrong_subject(self):
+        await self.begin(activate=False)
+        path = self.path + "/spike-session"
+        result = await self.client.post(path, headers=self.headers())
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(set(result.json()), {"access_token"})
+        self.assertEqual(result.headers["cache-control"], "private, no-store")
+        self.send_expiry = False
+        result = await self.client.post(path, headers=self.headers())
+        self.assertEqual(result.json()["error"]["code"], "PROVIDER_SHORT_SESSION_UNAVAILABLE")
+        self.send_expiry = True
+        self.token_subject = str(uuid4())
+        result = await self.client.post(path, headers=self.headers())
+        self.assertEqual(result.status_code, 502)
+        self.assertNotIn("access_token", result.json())
+
+    async def test_invalid_sample_and_provider_failure_do_not_complete_event(self):
+        row = await self.begin()
+        payload = self.payload(row.provider_user_id)
+        initial = await self.counts()
+        for value, unit in ((True, "bpm"), ("83", "bpm"), (-1, "bpm"), (83, "wrong"), (1_000_001, "bpm")):
+            self.sample_value, self.sample_unit = value, unit
+            result = await self.webhook(payload)
+            self.assertEqual(result.status_code, 502, result.text)
+            self.assertEqual(await self.counts(), initial)
+        self.sample_value, self.sample_unit = 83, "bpm"
+        self.series_status = 503
+        self.assertEqual((await self.webhook(payload)).status_code, 502)
+        self.series_status = 200
+        self.assertEqual((await self.webhook(payload)).status_code, 200)
+        self.assertEqual((await self.counts())[1], 1)
+
+    async def test_health_payload_and_values_are_absent_from_logs(self):
+        row = await self.begin()
+        self.caplog.set_level(logging.INFO)
+        payload = self.payload(row.provider_user_id, extra="fixture-health-payload-marker")
+        self.assertEqual((await self.webhook(payload)).status_code, 200)
+        self.sample_value = "fixture-invalid-health-value"
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 502)
+        for marker in (
+            "fixture-health-payload-marker", "83.12563", "fixture-invalid-health-value",
+            row.provider_user_id, "from_timestamp", FIXTURE["spike_api_key"], FIXTURE["spike_webhook_secret"],
+        ):
+            self.assertNotIn(marker, self.caplog.text)
+
+    @unittest.skipUnless(POSTGRES_DSN, "requiere PostgreSQL 16 desechable migrado")
+    async def test_postgres_enforces_single_active_connection(self):
+        row = await self.begin()
+        async with self.sessions() as db:
+            active = await db.get(WearableConnection, row.id)
+            self.assertEqual(active.status, "active")
+            second = WearableConnection(
+                patient_id=row.patient_id, consent_id=row.consent_id, provider="spike",
+                provider_user_id=uuid4().hex, status="pending", linked_by=row.linked_by,
+                linked_at=datetime.now(NOW),
+            )
+            db.add(second)
+            await db.flush()
+            second.status = "active"
+            with self.assertRaisesRegex(IntegrityError, "uq_wearable_active_patient"):
+                await db.flush()
