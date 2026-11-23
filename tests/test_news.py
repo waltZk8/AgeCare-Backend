@@ -302,6 +302,9 @@ class NewsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(request.url),
                              "https://generativelanguage.googleapis.com/v1beta/models/gemini-fixture:generateContent")
             body = json.loads(request.content)
+            prompt = body["contents"][0]["parts"][0]["text"].lower()
+            for exclusion in ("guerra", "muerte", "accidente"):
+                self.assertIn(exclusion, prompt)
             self.assertEqual(body["tools"], [{"google_search": {}}])
             self.assertEqual(body["generationConfig"]["responseMimeType"], "application/json")
             return httpx.Response(200, json={"candidates": [{
@@ -323,6 +326,18 @@ class NewsTests(unittest.IsolatedAsyncioTestCase):
             row = (await db.execute(text("SELECT status,provider,approved_at FROM news_items"))).one()
             self.assertEqual(tuple(row), ("draft", "gemini", None))
         self.assertEqual((await self.feed()).json()["items"], [])
+
+    async def test_ingest_discards_rescue_after_accident_and_keeps_community_news(self):
+        rescue = self.payload(title="Vecinos celebran un reencuentro",
+                              summary="Una familia recupera a su perro tras un accidente.",
+                              source_url="https://example.com/reencuentro")
+        positive = self.payload()
+        transport = self.gemini_transport([rescue, positive])
+        async with self.sessions() as db:
+            self.assertEqual(await ingest(db, self.ingest_settings(news_ingest_batch_size=2),
+                                          transport=transport), 1)
+            row = (await db.execute(text("SELECT title,status FROM news_items"))).one()
+            self.assertEqual(tuple(row), (positive["title"], "draft"))
 
     async def test_ingest_quota_survives_approval_and_resets_next_day(self):
         def unexpected(request):

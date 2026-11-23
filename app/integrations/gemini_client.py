@@ -21,9 +21,18 @@ _SCHEMA = {"type": "array", "items": {
 
 async def suggestions(settings: Settings, count: int, transport=None) -> tuple[list, set[str]]:
     prompt = (
-        f"Busca con Google Search hasta {count} noticias positivas recientes y verificables. "
-        "Escribe en español para personas mayores, con título de hasta 160 caracteres y "
-        "resumen de hasta 300. Evita publicidad, alarmismo y consejos médicos. "
+        f"Busca con Google Search hasta {count} noticias recientes y verificables del mundo. "
+        "Elige solo buenas noticias que puedan alegrar a una persona mayor o emocionarla "
+        "de forma positiva. Busca historias esperanzadoras sobre ciencia, naturaleza y animales, "
+        "cultura y arte, comunidad y solidaridad, innovación útil, salud y bienestar cotidiano, "
+        "logros y celebraciones. Escribe en español con un tono cálido y sencillo para personas "
+        "mayores, con título de hasta 160 caracteres y resumen de hasta 300. "
+        "Excluye guerras y conflictos, violencia, crímenes, muertes y fallecimientos, accidentes "
+        "y tragedias, desastres, terrorismo, política y elecciones, polémicas, economía alarmista, "
+        "enfermedades y epidemias. Descarta también publicidad, alarmismo, curas milagrosas y "
+        "consejos médicos. Omite toda noticia que mezcle una buena nueva con un hecho trágico, "
+        "como un rescate tras un accidente, aunque el desenlace sea feliz. Ante la duda, omite "
+        "la noticia y devuelve menos resultados, incluso una lista vacía si es necesario. "
         "Copia en source_url la URI exacta de la fuente de búsqueda. Indica la fecha de "
         "publicación con zona horaria. Omite artículos sin fecha o fuente comprobable."
     )
