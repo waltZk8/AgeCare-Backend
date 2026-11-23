@@ -8,6 +8,7 @@ variables desde Azure Key Vault / App Service Configuration, tal como indica
 la Guía de Instalación y Despliegue.
 """
 from functools import lru_cache
+import re
 from typing import Annotated
 
 from pydantic import (
@@ -37,6 +38,12 @@ class Settings(WearableSimulatorSettings):
     admin_app_notify_token: SecretStr = SecretStr("")
     admin_rate_limit_per_minute: int = Field(default=120, ge=1)
     news_bridge_key: SecretStr = SecretStr("")
+    news_ingest_enabled: Annotated[bool, BeforeValidator(lambda value: value or False)] = False
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_model: str = ""
+    news_ingest_interval_hours: int = Field(default=12, ge=1)
+    news_ingest_batch_size: int = Field(default=5, ge=1, le=50)
+    news_ingest_daily_cap: int = Field(default=10, ge=1)
     elder_pairing_enabled: bool = True
     elder_pairing_ttl_minutes: int = Field(default=15, ge=1)
     elder_pairing_trust_forwarded_for: bool = False
@@ -118,6 +125,23 @@ class Settings(WearableSimulatorSettings):
                 "ctx": {"error": ValueError("Spike requiere " + ", ".join(missing))},
             }], hide_input=True)
         self.spike_api_base_url = str(url)
+        return self
+
+    @model_validator(mode="after")
+    def validate_news_ingest(self):
+        if self.news_ingest_enabled:
+            missing = []
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,}", self.gemini_api_key.get_secret_value()):
+                missing.append("GEMINI_API_KEY válida")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", self.gemini_model):
+                missing.append("GEMINI_MODEL (identificador simple)")
+            if self.db_echo:
+                missing.append("DB_ECHO=false")
+            if missing:
+                raise ValidationError.from_exception_data("Settings", [{
+                    "type": "value_error", "loc": ("NEWS_INGEST_ENABLED",), "input": None,
+                    "ctx": {"error": ValueError("La ingesta requiere " + ", ".join(missing))},
+                }], hide_input=True)
         return self
 
     @field_validator("news_bridge_key")

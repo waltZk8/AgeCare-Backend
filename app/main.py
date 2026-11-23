@@ -21,6 +21,7 @@ from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
 from app.integrations.console_client import configured
 from app.integrations.console_sync import run_periodically
+from app.integrations.news_ingest import run_news_periodically
 
 logging.basicConfig(level=logging.INFO)
 
@@ -29,12 +30,17 @@ log_email_configuration(settings, source="startup")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(run_periodically()) if configured() else None
+    tasks = []
+    if configured():
+        tasks.append(asyncio.create_task(run_periodically()))
+    if settings.news_ingest_enabled:
+        tasks.append(asyncio.create_task(run_news_periodically(settings)))
     try:
         yield
     finally:
-        if task is not None:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
 

@@ -21,7 +21,7 @@ from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
 from app.features.spike_client import (
     PROVIDER, SIGNATURE_HEADER, WEBHOOK_MAX_BYTES, Notification, SpikeClient,
-    decode_notifications, valid_signature,
+    decode_notifications, user_signature, valid_signature,
 )
 from app.models.enums import RoleType
 from app.models.patient import Patient
@@ -187,10 +187,8 @@ async def connection_status(
     }
 
 
-@router.post(PATH + "/spike-session", dependencies=[Depends(simple_rate_limit(5, 60))])
-async def spike_session(
+async def authorized_connection(
     patient_id: UUID,
-    response: Response,
     settings: Settings = Depends(provider_enabled),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -200,6 +198,30 @@ async def spike_session(
     connection = await open_connection(db, patient_id, consent.id)
     if connection is None:
         raise AppError(409, "WEARABLE_NOT_LINKED", "Inicia la vinculación de un wearable.")
+    return connection
+
+
+@router.post(PATH + "/spike-connection", dependencies=[Depends(simple_rate_limit(5, 60))])
+async def spike_connection(
+    response: Response,
+    connection: WearableConnection = Depends(authorized_connection),
+    settings: Settings = Depends(provider_enabled),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "application_id": settings.spike_app_id,
+        "end_user_id": connection.provider_user_id,
+        "signature": user_signature(settings, connection.provider_user_id),
+    }
+
+
+@router.post(PATH + "/spike-session", dependencies=[Depends(simple_rate_limit(5, 60))])
+async def spike_session(
+    response: Response,
+    connection: WearableConnection = Depends(authorized_connection),
+    settings: Settings = Depends(provider_enabled),
+):
+    """Ruta de compatibilidad. El SDK móvil de AgeCare usa spike-connection."""
     try:
         async with timeout(6), httpx.AsyncClient(trust_env=False) as http:
             token = await SpikeClient(settings, http).session_token(connection.provider_user_id)
