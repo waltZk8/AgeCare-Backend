@@ -46,6 +46,7 @@ class Settings(WearableSimulatorSettings):
     news_auto_publish: Annotated[bool, BeforeValidator(lambda v: True if isinstance(v, str) and not v.strip() else v)] = True
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = ""
+    gemini_fallback_model: str = ""
     news_rss_feeds: str = DEFAULT_NEWS_FEEDS
     news_ingest_interval_hours: int = Field(default=12, ge=1)
     news_ingest_batch_size: int = Field(default=5, ge=1, le=50)
@@ -147,7 +148,7 @@ class Settings(WearableSimulatorSettings):
                 "ctx": {"error": ValueError("NEWS_RSS_FEEDS requiere hasta 10 fuentes HTTPS públicas")},
             }], hide_input=True) from None
 
-    @field_validator("gemini_api_key", "gemini_model", mode="before")
+    @field_validator("gemini_api_key", "gemini_model", "gemini_fallback_model", mode="before")
     @classmethod
     def normalize_gemini_setting(cls, value):
         if isinstance(value, SecretStr):
@@ -161,12 +162,14 @@ class Settings(WearableSimulatorSettings):
 
     @model_validator(mode="after")
     def validate_news_ingest(self):
+        self.gemini_fallback_model = self.gemini_fallback_model or "gemini-3.8-flash"
         if self.news_ingest_enabled:
             missing = []
             if not re.fullmatch(r"[A-Za-z0-9._~-]{16,}", self.gemini_api_key.get_secret_value()):
                 missing.append("GEMINI_API_KEY válida")
-            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", self.gemini_model):
-                missing.append("GEMINI_MODEL (identificador simple)")
+            for name in ("gemini_model", "gemini_fallback_model"):
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", getattr(self, name)):
+                    missing.append(f"{name.upper()} (identificador simple)")
             if self.db_echo:
                 missing.append("DB_ECHO=false")
             if missing:

@@ -1,5 +1,6 @@
 """Batch ingestion shared by the scheduler and the news administration endpoint."""
 from collections import Counter
+from typing import NamedTuple
 from itertools import zip_longest
 import asyncio
 import logging
@@ -10,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.database import AsyncSessionLocal
 from app.features.news import NewsInput, editorial_blocked, insert_draft, transition_status
-from app.integrations.gemini_client import classify
+from app.integrations.gemini_client import classify_with_status
 from app.integrations.rss_client import fetch_feed
 
 logger = logging.getLogger(__name__)
@@ -26,13 +27,22 @@ async def remaining(db: AsyncSession, cap: int) -> int:
     return max(0, cap - used)
 
 
+class CycleResult(NamedTuple):
+    created: int
+    transient: bool = False
+
+
 async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int:
+    return (await _ingest_cycle(db, settings, transport=transport)).created
+
+
+async def _ingest_cycle(db: AsyncSession, settings: Settings, *, transport=None) -> CycleResult:
     if not settings.news_ingest_enabled:
-        return 0
+        return CycleResult(0)
     async with db.begin():
         count = min(settings.news_ingest_batch_size, await remaining(db, settings.news_ingest_daily_cap))
     if not count:
-        return 0
+        return CycleResult(0)
 
     feeds = await asyncio.gather(*(fetch_feed(url, transport) for url in settings.news_rss_feeds.split(",")))
     # Interleave sources so a prolific publisher cannot consume the whole batch.
@@ -53,13 +63,18 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
                 break
     candidates = candidates[:15]
     if not candidates:
-        return 0
+        return CycleResult(0)
     original_count = len(candidates)
     candidates = [item for item in candidates if not editorial_blocked(item["title"])
                   and not editorial_blocked(item["description"])]
     numbered = [dict(index=i, title=item["title"], description=item["description"])
                 for i, item in enumerate(candidates)]
-    decisions = await classify(settings, numbered, transport) if numbered else []
+    decisions = []
+    if numbered:
+        result = await classify_with_status(settings, numbered, transport)
+        if result.transient:
+            return CycleResult(0, transient=True)
+        decisions = result.items
     indexed = [row for row in decisions if isinstance(row, dict) and type(row.get("index")) is int
                and 0 <= row["index"] < len(candidates)]
     frequency = Counter(row["index"] for row in indexed)
@@ -107,14 +122,22 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
             created += 1
     logger.info("Noticias publicadas=%d borradores=%d descartadas=%d",
                 published, created - published, original_count - len(accepted))
-    return created
+    return CycleResult(created)
 
 
 async def run_news_periodically(settings: Settings) -> None:
+    retries = 0
     while settings.news_ingest_enabled:
+        delay = settings.news_ingest_interval_hours * 3600
         try:
             async with AsyncSessionLocal() as db:
-                await ingest(db, settings)
+                result = await _ingest_cycle(db, settings)
+            if result.transient and retries < 6:
+                retries += 1
+                delay = 600
+            else:
+                retries = 0
         except Exception:
+            retries = 0
             logger.warning("No se pudo completar el ciclo de ingesta de noticias")
-        await asyncio.sleep(settings.news_ingest_interval_hours * 3600)
+        await asyncio.sleep(delay)

@@ -16,6 +16,7 @@ Aplica primero la migración `news_images_20261128` en la base del backend. En e
 | `NEWS_AUTO_PUBLISH` | Activa por defecto, incluso si se deja vacía. Usa `false` o `0` para guardar como borrador toda nueva noticia seleccionada. Solo tiene efecto con la recolección activa. |
 | `GEMINI_API_KEY` | Clave del proyecto de Google AI Studio con acceso al nivel gratuito. |
 | `GEMINI_MODEL` | Identificador de un modelo disponible en el nivel gratuito de tu proyecto que admita salida JSON estructurada. |
+| `GEMINI_FALLBACK_MODEL` | Opcional. Modelo que se consulta si el principal sigue sin responder por un problema temporal. Si se omite o se deja vacío, se usa `gemini-3.8-flash`. Si coincide con el principal, solo se consulta ese modelo. |
 | `NEWS_BRIDGE_KEY` | Clave administrativa de al menos 32 caracteres para revisar, publicar y retirar noticias. |
 | `NEWS_RSS_FEEDS` | Opcional. Hasta diez direcciones HTTPS públicas separadas por comas. Vacía o ausente usa `https://www.goodnewsnetwork.org/feed/` y `https://www.optimistdaily.com/feed/`. |
 | `NEWS_INGEST_INTERVAL_HOURS` | Horas entre ciclos de cada proceso activo. Por defecto 12, mínimo 1. |
@@ -25,6 +26,14 @@ Aplica primero la migración `news_images_20261128` en la base del backend. En e
 Si cambias las fuentes, usa la dirección final del feed. AgeCare acepta RSS o Atom en XML UTF-8 sin compresión, hasta 1 MiB por fuente. Omite redirecciones y exige que cada enlace de artículo tenga el mismo nombre de host que el feed (incluido `www`, cuando corresponda).
 
 Mantén `DB_ECHO=false`. Para usar los límites predeterminados, omite las variables numéricas. AgeCare omite los enlaces ya guardados y agrupa hasta 15 candidatos en una petición sin Google Search. Los descartes editoriales pueden volver a evaluarse en ciclos posteriores. Varias réplicas pueden consumir cuota simultáneamente. Google aplica límites por proyecto y modelo, por ejemplo de solicitudes y tokens por minuto. Consulta la cuota efectiva de tu proyecto en AI Studio. Si se agota, ese ciclo puede terminar sin guardar noticias. [Límites oficiales de Gemini](https://ai.google.dev/gemini-api/docs/rate-limits)
+
+## Qué hacer si Google responde 503 o 429
+
+Un **503** indica que el servicio está temporalmente indisponible. Espera al reintento automático. Un **429** indica que se alcanzó un límite de uso. Si se repite, revisa la cuota del proyecto en Google AI Studio antes de iniciar otro ciclo manual.
+
+AgeCare hace hasta tres intentos con el modelo principal, con pausas de unos 3 y 8 segundos. Si Google pide más tiempo, la pausa puede llegar a 30 segundos. Si persiste el fallo temporal, AgeCare prueba el modelo de respaldo hasta dos veces. Cada intento puede consumir cuota de Google.
+
+Si ningún modelo logra responder por un fallo temporal, AgeCare vuelve a recoger noticias a los 10 minutos. Hace hasta seis reintentos de ciclo y después retoma el horario habitual (por defecto, cada 12 horas). Si un ciclo se completa, no hay artículos nuevos o se agotó el cupo diario de AgeCare, también retoma el horario habitual.
 
 ## Cómo retirar una noticia
 

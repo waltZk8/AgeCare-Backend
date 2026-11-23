@@ -10,7 +10,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -19,8 +19,8 @@ from sqlalchemy import JSON, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 from app.main import app
-from app.integrations.gemini_client import classify
-from app.integrations.news_ingest import ingest
+from app.integrations.gemini_client import classify, classify_with_status
+from app.integrations.news_ingest import ingest, run_news_periodically
 from app.core.config import Settings
 from app.core.database import Base, get_db
 from app.core.rate_limit import _hits
@@ -533,12 +533,97 @@ class NewsTests(unittest.IsolatedAsyncioTestCase):
             cases.append((reply(200, json={"candidates": [candidate]}), unexpected))
 
         for index, (handler, expected) in enumerate(cases):
-            with self.subTest(case=index), self.assertLogs(level="INFO") as logs:
+            with self.subTest(case=index), self.assertLogs(level="INFO") as logs, patch("app.integrations.gemini_client.sleep"):
                 async with self.sessions() as db:
                     self.assertEqual(await classify(settings, [], httpx.MockTransport(handler)), [])
                 self.assertIn(f"WARNING:app.integrations.gemini_client:{expected}", logs.output)
                 self.assertNotIn(secret, " ".join(logs.output))
                 self.assertNotIn(message, " ".join(logs.output))
+
+    async def test_gemini_attempts_and_final_status(self):
+        primary = "gemini-fixture"
+        fallback = "gemini-3.8-flash"
+        cases = [
+            ([503, 200], "", [primary] * 2, False),
+            ([503] * 3 + [200], ' "alternate" ', [primary] * 3 + ["alternate"], False),
+            ([503] * 5, " ", [primary] * 3 + [fallback] * 2, True),
+            ([503] * 3, primary, [primary] * 3, True),
+            ([500, 502, 504], primary, [primary] * 3, True),
+            ([429, 200], primary, [primary] * 2, False),
+        ]
+        cases.extend(([code], "", [primary], False) for code in (400, 401, 403, 404))
+        for codes, configured, expected, transient in cases:
+            with self.subTest(codes=codes, configured=configured):
+                settings = self.ingest_settings(gemini_fallback_model=configured)
+                models = []
+
+                def handle(request):
+                    code = codes[len(models)]
+                    models.append(request.url.path.split("/")[-1].split(":")[0])
+                    return httpx.Response(code, json={"candidates": [{
+                        "finishReason": "STOP", "content": {"parts": [{"text": "[1]"}]},
+                    }]})
+
+                with patch("app.integrations.gemini_client.sleep"):
+                    result = await classify_with_status(settings, [], httpx.MockTransport(handle))
+                self.assertEqual(models, expected)
+                self.assertEqual(result.items, [1] if codes[-1] == 200 else [])
+                self.assertEqual(result.transient, transient)
+        with self.assertRaises(ValidationError):
+            self.ingest_settings(gemini_fallback_model="../bad")
+
+    async def test_retry_after_survives_model_switch(self):
+        settings = self.ingest_settings(gemini_fallback_model="alternate")
+        headers = iter(["14", "100", "24", "invalid", "30"])
+        with patch("app.integrations.gemini_client.sleep") as sleep:
+            result = await classify_with_status(settings, [], httpx.MockTransport(
+                lambda request: httpx.Response(429, headers={"Retry-After": next(headers)})))
+        self.assertTrue(result.transient)
+        delays = [call.args[0] for call in sleep.await_args_list]
+        self.assertEqual(delays[:3], [14, 30, 24])
+        self.assertTrue(3 <= delays[3] <= 3.5)
+
+    async def test_network_exhaustion_and_cancellation(self):
+        def offline(request):
+            raise httpx.ConnectError("offline", request=request)
+
+        with patch("app.integrations.gemini_client.sleep") as sleep:
+            result = await classify_with_status(self.ingest_settings(), [], httpx.MockTransport(offline))
+            self.assertEqual(result.items, [])
+            self.assertTrue(result.transient)
+            self.assertEqual(sleep.await_count, 3)
+            sleep.side_effect = asyncio.CancelledError
+            with self.assertRaises(asyncio.CancelledError):
+                await classify(self.ingest_settings(), [], httpx.MockTransport(offline))
+
+    async def test_scheduler_retry_limit_and_reset(self):
+        settings = self.ingest_settings(gemini_fallback_model="gemini-fixture")
+        normal = settings.news_ingest_interval_hours * 3600
+        statuses = iter(([503] * 3) * 8 + [403] + [503] * 3)
+        rss = self.gemini_transport([self.payload()])
+
+        async def handle(request):
+            if request.url.host == "example.com":
+                return await rss.handle_async_request(request)
+            return httpx.Response(next(statuses))
+
+        from app.integrations.news_ingest import _ingest_cycle
+        async def cycle(db, config):
+            return await _ingest_cycle(db, config, transport=httpx.MockTransport(handle))
+
+        delays = []
+        async def wait(seconds):
+            delays.append(seconds)
+            if len(delays) == 10:
+                raise asyncio.CancelledError
+
+        with patch("app.integrations.news_ingest.AsyncSessionLocal", self.sessions), patch(
+            "app.integrations.news_ingest._ingest_cycle", side_effect=cycle
+        ), patch("app.integrations.news_ingest.asyncio.sleep", side_effect=wait), patch(
+            "app.integrations.gemini_client.sleep", new_callable=AsyncMock
+        ), self.assertRaises(asyncio.CancelledError):
+            await run_news_periodically(settings)
+        self.assertEqual(delays, [600] * 6 + [normal, 600, normal, 600])
 
     async def test_manual_ingest_uses_existing_news_key(self):
         url = "/api/v1/admin/news/ingest"
