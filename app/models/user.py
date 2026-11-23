@@ -10,7 +10,7 @@ Especificación de Endpoints Backend v1.
 """
 import uuid
 
-from sqlalchemy import String, Enum, Boolean, CheckConstraint
+from sqlalchemy import String, Enum, Boolean, CheckConstraint, false
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -48,6 +48,8 @@ class User(TimestampMixin, Base):
     # Hash Argon2 de la contraseña (ver app/core/security.py). Nunca se
     # almacena ni se loguea la contraseña en texto plano.
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    password_was_reset: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)

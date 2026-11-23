@@ -22,6 +22,7 @@ database_url, connect_args = connection_options(settings.database_url, settings.
 engine = create_async_engine(
     database_url,
     echo=settings.db_echo,
+    hide_parameters=True,
     connect_args=connect_args,
     pool_pre_ping=True,
     future=True,

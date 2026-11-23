@@ -26,6 +26,9 @@ from app.core.exceptions import rate_limited
 # La ruta parametrizada evita evadir el límite cambiando el ID del paciente.
 _hits: dict[tuple[str, ...], list[float]] = defaultdict(list)
 
+_expirations: dict[tuple[str, ...], float] = {}
+_next_cleanup = 0.0
+
 
 def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
     """
@@ -44,9 +47,16 @@ def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
 
 def check_rate_limit(bucket: tuple[str, ...], max_requests: int, window_seconds: int) -> None:
     """Consume a process-local bucket; callers supply only opaque IDs or IPs."""
+    global _next_cleanup
     now = time.monotonic()
+    if now >= _next_cleanup:
+        for expired in [key for key, end in _expirations.items() if end <= now]:
+            _hits.pop(expired, None)
+            del _expirations[expired]
+        _next_cleanup = now + 60
     recent = [t for t in _hits[bucket] if t > now - window_seconds]
     if len(recent) >= max_requests:
         raise rate_limited()
     recent.append(now)
     _hits[bucket] = recent
+    _expirations[bucket] = now + window_seconds
