@@ -1,4 +1,4 @@
-"""Manually curated positive news. URL checks are lexical; nothing is fetched."""
+"""Positive news with mandatory editorial approval and offline source URL validation."""
 from datetime import datetime, timezone
 from hmac import compare_digest
 from ipaddress import ip_address
@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
 from sqlalchemy import DateTime, bindparam, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -155,17 +156,22 @@ bridge = APIRouter(prefix="/news/bridge", dependencies=[
 ])
 
 
-@bridge.post("/items", status_code=201)
-async def create_item(payload: NewsInput, db: AsyncSession = Depends(get_db)):
+async def insert_draft(db: AsyncSession, payload: NewsInput, provider: Literal["manual", "gemini"]):
     item_id = uuid4()
     result = await db.execute(text(
         "INSERT INTO news_items "
         "(id,title,summary,source_name,source_url,published_at,category,locale,is_test,status,provider) "
-        "VALUES (:id,:title,:summary,:source_name,:source_url,:published_at,:category,:locale,:is_test,'draft','manual') "
+        "VALUES (:id,:title,:summary,:source_name,:source_url,:published_at,:category,:locale,:is_test,'draft',:provider) "
         "ON CONFLICT (source_url) DO NOTHING RETURNING id"
     ).bindparams(bindparam("published_at", type_=DateTime(timezone=True))),
-        dict(id=item_id, **payload.model_dump()))
-    if result.scalar_one_or_none() is None:
+        dict(id=item_id, provider=provider, **payload.model_dump()))
+    return item_id if result.scalar_one_or_none() is not None else None
+
+
+@bridge.post("/items", status_code=201)
+async def create_item(payload: NewsInput, db: AsyncSession = Depends(get_db)):
+    item_id = await insert_draft(db, payload, "manual")
+    if item_id is None:
         raise AppError(409, "NEWS_DUPLICATE", "Esta fuente ya tiene una noticia registrada.")
     await db.commit()
     return {"id": item_id, "status": "draft"}
@@ -202,3 +208,15 @@ async def bridge_items(status: NewsStatus = "draft", db: AsyncSession = Depends(
 
 
 router.include_router(bridge)
+
+
+@router.post("/admin/news/ingest", dependencies=[Depends(simple_rate_limit(30, 60)), Depends(require_news_key)])
+async def ingest_news(db: AsyncSession = Depends(get_db)):
+    from app.integrations.news_ingest import ingest
+
+    try:
+        created = await ingest(db, get_settings())
+    except SQLAlchemyError:
+        # SQL exceptions may embed bound article text.
+        raise AppError(503, "NEWS_STORE_UNAVAILABLE", "No se pudo guardar el lote de noticias.") from None
+    return {"created": created}

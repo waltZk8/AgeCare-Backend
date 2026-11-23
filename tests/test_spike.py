@@ -305,7 +305,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         for method, path in [
             ("POST", self.path), ("POST", self.path + "/consent"),
             ("DELETE", self.path + "/consent"), ("GET", self.path + "/status"),
-            ("POST", self.path + "/spike-session"), ("POST", WEBHOOK),
+            ("POST", self.path + "/spike-session"), ("POST", self.path + "/spike-connection"), ("POST", WEBHOOK),
         ]:
             response = await self.client.request(method, path)
             self.assertEqual(response.status_code, 404, response.text)
@@ -315,7 +315,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         other = self.path.replace(str(self.patient.id), str(self.other_patient.id))
         for method, suffix in [
             ("POST", ""), ("POST", "/consent"), ("DELETE", "/consent"),
-            ("GET", "/status"), ("POST", "/spike-session"),
+            ("GET", "/status"), ("POST", "/spike-session"), ("POST", "/spike-connection"),
         ]:
             for path, user in ((other, "owner"), (self.path, "family"), (self.path, "doctor")):
                 response = await self.client.request(method, path + suffix, headers=self.headers(user))
@@ -442,6 +442,28 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(self.path, headers=self.headers())).json()["status"], "pending")
         async with self.sessions() as db:
             self.assertEqual((await db.get(WearableConnection, row.id)).status, "revoked")
+
+    async def test_sdk_connection_requires_current_consent_and_open_link(self):
+        path = self.path + "/spike-connection"
+        missing = await self.client.post(path, headers=self.headers())
+        self.assertEqual((missing.status_code, missing.json()["error"]["code"]), (409, "CONSENT_REQUIRED"))
+        await self.client.post(self.path + "/consent", headers=self.headers())
+        unlinked = await self.client.post(path, headers=self.headers())
+        self.assertEqual((unlinked.status_code, unlinked.json()["error"]["code"]), (409, "WEARABLE_NOT_LINKED"))
+        row = await self.begin(activate=False)
+        response = await self.client.post(path, headers=self.headers())
+        key = FIXTURE["spike_api_key"]
+        signature = hmac.digest(key.encode(), row.provider_user_id.encode(), "sha256").hex()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        self.assertEqual(response.json(), {"application_id": FIXTURE["spike_app_id"],
+                                          "end_user_id": row.provider_user_id, "signature": signature})
+        self.assertNotIn(key, response.text)
+        self.assertNotIn(signature, self.caplog.text)
+        self.assertEqual(self.outbound, [])
+        self.settings = configuration(consent_policy_version="fixture-policy-v2")
+        expired = await self.client.post(path, headers=self.headers())
+        self.assertEqual(expired.json()["error"]["code"], "CONSENT_REQUIRED")
 
     async def test_session_returns_only_token_and_refuses_persistent_or_wrong_subject(self):
         await self.begin(activate=False)

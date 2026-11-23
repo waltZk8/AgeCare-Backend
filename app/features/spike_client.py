@@ -157,6 +157,12 @@ def _upstream_error() -> AppError:
     return AppError(502, "PROVIDER_RESPONSE_INVALID", "Spike no entregó una respuesta utilizable.")
 
 
+def user_signature(settings: Settings, provider_user_id: str) -> str:
+    return hmac.digest(
+        settings.spike_api_key.get_secret_value().encode(), provider_user_id.encode(), "sha256",
+    ).hex()
+
+
 class SpikeClient:
     def __init__(self, settings: Settings, http: httpx.AsyncClient):
         self.settings = settings
@@ -182,15 +188,10 @@ class SpikeClient:
     async def _access_token(self, provider_user_id: str) -> str:
         # VERIFICAR contra docs.spikeapi.com con cuenta real
         # La descripción indica string para application_id y el ejemplo envía un entero.
-        signature = hmac.digest(
-            self.settings.spike_api_key.get_secret_value().encode(),
-            provider_user_id.encode(),
-            "sha256",
-        ).hex()
         result = await self._request("POST", AUTH_PATH, json={
             "application_id": self.settings.spike_app_id,
             "application_user_id": provider_user_id,
-            "signature": signature,
+            "signature": user_signature(self.settings, provider_user_id),
         })
         token = result.get("access_token") if isinstance(result, dict) else None
         if not isinstance(token, str) or not token or len(token) > 8192 or token.count(".") != 2:
