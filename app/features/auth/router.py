@@ -3,7 +3,7 @@ Router del feature `auth`.
 
 Corresponde a `lib/features/auth/` del frontend: implementa registro y login.
 
-Incluye refresh rotatorio y logout revocable. Recuperación de contraseña pendiente.
+Incluye refresh rotatorio y logout revocable. Recuperación de contraseña mediante correo verificado.
 """
 import logging
 from uuid import UUID
@@ -24,7 +24,10 @@ from app.features.auth.sessions import session_metadata, supersede_previous, ins
 from app.core.exceptions import AppError, unauthorized
 from app.models.user import User
 
+from app.features.auth.password_recovery import router as password_router
+
 router = APIRouter(prefix="/auth", tags=["auth"])
+router.include_router(password_router)
 
 
 async def require_standard_email_account(user: User = Depends(get_current_user)) -> None:

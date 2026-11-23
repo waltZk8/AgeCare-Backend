@@ -21,7 +21,7 @@ _DUMMY_PASSWORD_HASH = hash_password("agecare-nonexistent-account")
 
 async def login_user(db: AsyncSession, data: LoginRequest, origin=None) -> tuple[User, str, str]:
     """Valida credenciales y emite una sesión sin revelar si el correo existe."""
-    user = await db.scalar(select(User).where(func.lower(User.email) == data.email.casefold()))
+    user = await db.scalar(select(User).where(func.lower(User.email) == data.email.casefold()).with_for_update())
     eligible = user is not None and getattr(user, "account_kind", "standard") == "standard"
     password_hash = user.password_hash if eligible else _DUMMY_PASSWORD_HASH
     password_valid = verify_password(data.password, password_hash)

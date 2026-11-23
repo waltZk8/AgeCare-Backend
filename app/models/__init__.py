@@ -15,6 +15,7 @@ sprints) debe agregar aquí su import.
 """
 from app.models.patient import Patient  # noqa: F401
 from app.models.patient_member import PatientMember  # noqa: F401
+from app.models.password_reset import PasswordResetCode  # noqa: F401
 from app.models.user import User  # noqa: F401
 from app.models.circle import CircleInvitation, CircleMessage, CircleAttachment, EmailConfirmation  # noqa: F401
 from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock  # noqa: F401

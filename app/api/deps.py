@@ -51,6 +51,8 @@ async def get_current_user(
     if user is None:
         raise unauthorized() from None
 
+    if not claims.get('sid') and getattr(user, "password_was_reset", False):
+        raise unauthorized('La sesión se cerró. Inicia sesión nuevamente.')
     if claims.get('sid'):
         active = await db.scalar(select(RefreshSession.id).where(RefreshSession.family_id==UUID(claims['sid']), RefreshSession.user_id==user_id, RefreshSession.revoked_at.is_(None), RefreshSession.used_at.is_(None), RefreshSession.expires_at > datetime.now(timezone.utc)).limit(1))
         if active is None:

@@ -6,14 +6,24 @@ Los nombres de campo replican exactamente lo que envía/espera
 3.1 de la Especificación de Endpoints Backend v1.
 """
 import re
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, TypeAdapter, field_validator
+from pydantic import AfterValidator, BaseModel, EmailStr, Field, TypeAdapter, field_validator
 
 from app.models.enums import RoleType
 
 _ASSISTED_EMAIL = re.compile(r"elder-[0-9a-f]{32}@assisted\.agecare\.invalid", re.IGNORECASE | re.ASCII)
 _STANDARD_EMAIL = TypeAdapter(EmailStr)
+
+
+def _strong_password(value: str) -> str:
+    if not re.search(r"[a-zA-Z]", value) or not re.search(r"[0-9]", value):
+        raise ValueError("Debe incluir al menos una letra y un número")
+    return value
+
+
+AccountPassword = Annotated[str, Field(min_length=8, max_length=128), AfterValidator(_strong_password)]
 
 
 class RegisterRequest(BaseModel):
@@ -25,7 +35,7 @@ class RegisterRequest(BaseModel):
     # La regla (mínimo 8, al menos una letra y un número) es la misma que ya
     # valida register_screen.dart en el cliente; se repite aquí porque el
     # backend NUNCA debe confiar en la validación del cliente.
-    password: str = Field(min_length=8, max_length=128)
+    password: AccountPassword
     phone: str | None = Field(default=None, max_length=32)
     # Aceptado por compatibilidad de contrato con la app, pero el flujo de
     # invitaciones es explícitamente parte de un hito posterior (módulo de
@@ -39,13 +49,6 @@ class RegisterRequest(BaseModel):
     @classmethod
     def normalized_email(cls,value):
         return str(value).casefold()
-
-    @field_validator("password")
-    @classmethod
-    def password_must_be_strong(cls, v: str) -> str:
-        if not re.search(r"[a-zA-Z]", v) or not re.search(r"[0-9]", v):
-            raise ValueError("Debe incluir al menos una letra y un número")
-        return v
 
     @field_validator("full_name")
     @classmethod
