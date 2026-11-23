@@ -1,14 +1,17 @@
 """Batch ingestion shared by the scheduler and the news administration endpoint."""
+from collections import Counter
+from itertools import zip_longest
 import asyncio
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import AsyncSessionLocal
-from app.features.news import NewsInput, insert_draft
-from app.integrations.gemini_client import FIELDS, suggestions
+from app.features.news import NewsInput, editorial_blocked, insert_draft, transition_status
+from app.integrations.gemini_client import classify
+from app.integrations.rss_client import fetch_feed
 
 logger = logging.getLogger(__name__)
 
@@ -31,22 +34,58 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
     if not count:
         return 0
 
-    items, sources = await suggestions(settings, count, transport)
-    drafts = []
-    for raw in items:
-        if not isinstance(raw, dict) or raw.keys() != set(FIELDS):
-            continue
-        try:
-            # PostgreSQL text requires UTF-8 encodable strings without NUL.
-            if any(not isinstance(v, str) or b"\0" in v.encode("utf-8") for v in raw.values()):
-                continue
-            draft = NewsInput.model_validate(raw)
-        except (ValueError, OverflowError):
-            continue
-        if draft.source_url in sources:
-            drafts.append(draft)
-    if not drafts:
+    feeds = await asyncio.gather(*(fetch_feed(url, transport) for url in settings.news_rss_feeds.split(",")))
+    # Interleave sources so a prolific publisher cannot consume the whole batch.
+    by_url = {}
+    for group in zip_longest(*feeds):
+        for item in group:
+            if item:
+                by_url.setdefault(item["source_url"], item)
+    candidates = []
+    urls = list(by_url)
+    async with db.begin():
+        for offset in range(0, len(urls), 400):
+            chunk = urls[offset:offset + 400]
+            seen = set(await db.scalars(text("SELECT source_url FROM news_items WHERE source_url IN :urls")
+                                        .bindparams(bindparam("urls", expanding=True)), {"urls": chunk}))
+            candidates.extend(by_url[url] for url in chunk if url not in seen)
+            if len(candidates) >= 15:
+                break
+    candidates = candidates[:15]
+    if not candidates:
         return 0
+    original_count = len(candidates)
+    candidates = [item for item in candidates if not editorial_blocked(item["title"])
+                  and not editorial_blocked(item["description"])]
+    numbered = [dict(index=i, title=item["title"], description=item["description"])
+                for i, item in enumerate(candidates)]
+    decisions = await classify(settings, numbered, transport) if numbered else []
+    indexed = [row for row in decisions if isinstance(row, dict) and type(row.get("index")) is int
+               and 0 <= row["index"] < len(candidates)]
+    frequency = Counter(row["index"] for row in indexed)
+    accepted = []
+    for row in indexed:
+        index = row["index"]
+        if frequency[index] != 1 or row.get("include") is not True:
+            continue
+        positivity = row.get("positivity")
+        if type(positivity) is not int or not 1 <= positivity <= 5:
+            continue
+        item = candidates[index]
+        try:
+            draft = NewsInput(title=row["title_es"], summary=row["summary_es"], category=row["category"],
+                              source_name=item["source_name"], source_url=item["source_url"],
+                              published_at=item["published_at"], image_url=item["image_url"],
+                              image_credit=item["image_credit"])
+            if any(b"\0" in value.encode("utf-8") for value in draft.model_dump().values()
+                   if isinstance(value, str)):
+                continue
+        except (ValueError, KeyError, OverflowError):
+            continue
+        accepted.append((draft, settings.news_auto_publish and positivity >= 4))
+
+    published = 0
+    created = 0
 
     async with db.begin():
         # Serialize quota checks across workers, after the external request.
@@ -54,13 +93,20 @@ async def ingest(db: AsyncSession, settings: Settings, *, transport=None) -> int
             await db.execute(text("SELECT pg_advisory_xact_lock(197746, 1)"))
         else:
             await db.execute(text("BEGIN IMMEDIATE"))
-        slots = await remaining(db, settings.news_ingest_daily_cap)
-        created = 0
-        for draft in drafts:
+        slots = min(count, await remaining(db, settings.news_ingest_daily_cap))
+        for draft, auto_publish in accepted:
             if created >= slots:
                 break
-            if await insert_draft(db, draft, "gemini") is not None:
-                created += 1
+            item_id = await insert_draft(db, draft, "gemini")
+            if item_id is None:
+                continue
+            if auto_publish:
+                await transition_status(db, item_id, "approved")
+                await transition_status(db, item_id, "published")
+                published += 1
+            created += 1
+    logger.info("Noticias publicadas=%d borradores=%d descartadas=%d",
+                published, created - published, original_count - len(accepted))
     return created
 
 
