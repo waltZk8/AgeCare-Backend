@@ -12,17 +12,24 @@ from fastapi import APIRouter, Depends, status, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.rate_limit import simple_rate_limit
 from app.features.auth.schemas import LoginRequest, LoginResponse, RegisterRequest, RegisterResponse
 from app.features.auth.service import login_user, register_user
-from app.features.email_confirmation import is_mobile, issue_confirmation
+from app.features.email_confirmation import issue_confirmation
 from app.models.enums import RoleType
 from app.features.auth.sessions import request_origin, set_cookie, clear_cookie, refresh as rotate_session, revoke, COOKIE
 from app.features.auth.sessions import session_metadata, supersede_previous, inspect_session, revoke_access, cookie_family, require_context
-from app.core.exceptions import unauthorized
+from app.core.exceptions import AppError, unauthorized
+from app.models.user import User
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+async def require_standard_email_account(user: User = Depends(get_current_user)) -> None:
+    if getattr(user, "account_kind", "standard") == "assisted":
+        raise AppError(403, "ASSISTED_EMAIL_UNAVAILABLE", "Esta cuenta se vincula mediante un código de AgeCare.")
 
 @router.get("/options")
 async def registration_options():
@@ -91,7 +98,7 @@ async def register(
         email_verified=user.email_verified,
     )
     try:
-        response.confirmation_status = await issue_confirmation(db, user, mobile=is_mobile(request))
+        response.confirmation_status = await issue_confirmation(db, user, mobile=request.headers.get('X-AgeCare-Client') == 'mobile')
     except Exception:
         # La cuenta ya quedó creada: no inducir reintentos de registro.
         await db.rollback()

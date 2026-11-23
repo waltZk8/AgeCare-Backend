@@ -8,9 +8,12 @@ Los nombres de campo replican exactamente lo que envía/espera
 import re
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, field_validator
 
 from app.models.enums import RoleType
+
+_ASSISTED_EMAIL = re.compile(r"elder-[0-9a-f]{32}@assisted\.agecare\.invalid", re.IGNORECASE | re.ASCII)
+_STANDARD_EMAIL = TypeAdapter(EmailStr)
 
 
 class RegisterRequest(BaseModel):
@@ -77,13 +80,17 @@ class RegisterResponse(BaseModel):
 class LoginRequest(BaseModel):
     """Credenciales de POST /api/v1/auth/login."""
 
-    email: EmailStr
+    email: str
     password: str = Field(min_length=1,max_length=128)
 
-    @field_validator('email')
+    @field_validator('email', mode='before')
     @classmethod
     def normalized_email(cls,value):
-        return str(value).casefold()
+        # Pass synthetic identifiers to login so they receive the same 401 as
+        # an unknown account. Email sending and registration still use EmailStr.
+        if isinstance(value, str) and _ASSISTED_EMAIL.fullmatch(value.strip()):
+            return value.strip().casefold()
+        return _STANDARD_EMAIL.validate_python(value).casefold()
 
 
 class LoginResponse(RegisterResponse):

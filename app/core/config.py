@@ -8,19 +8,134 @@ variables desde Azure Key Vault / App Service Configuration, tal como indica
 la Guía de Instalación y Despliegue.
 """
 from functools import lru_cache
+from typing import Annotated
 
-from pydantic import Field, SecretStr, EmailStr, HttpUrl, field_validator
+from pydantic import (
+    BeforeValidator, EmailStr, Field, HttpUrl, SecretStr, ValidationError,
+    field_validator, model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class WearableSimulatorSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    wearable_simulator_enabled: Annotated[bool, BeforeValidator(lambda value: value or False)] = False
+
+
+class Settings(WearableSimulatorSettings):
     # --- Aplicación ---
     app_name: str = "AgeCare API"
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"  # development | staging | production
     debug: bool = False
+    support_bridge_key: SecretStr = SecretStr("")
+    console_integration_enabled: bool = False
+    console_sync_interval_seconds: int = Field(default=300, ge=60)
+    console_base_url: str = ""
+    admin_integration_token: SecretStr = SecretStr("")
+    admin_app_notify_token: SecretStr = SecretStr("")
+    admin_rate_limit_per_minute: int = Field(default=120, ge=1)
+    news_bridge_key: SecretStr = SecretStr("")
+    elder_pairing_enabled: bool = True
+    elder_pairing_ttl_minutes: int = Field(default=15, ge=1)
+    elder_pairing_trust_forwarded_for: bool = False
+    pairing_pepper: SecretStr = SecretStr("")
+    spike_enabled: Annotated[bool, BeforeValidator(lambda value: value or False)] = False
+    spike_app_id: Annotated[
+        int | None, BeforeValidator(lambda value: None if value == "" else value)
+    ] = Field(default=None, gt=0)
+    spike_api_key: SecretStr = SecretStr("")
+    spike_webhook_secret: SecretStr = SecretStr("")
+    spike_api_base_url: str = ""
+    consent_policy_version: str = Field(default="", max_length=64)
+
+    @field_validator("console_base_url")
+    @classmethod
+    def validate_console_origin(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        try:
+            url = HttpUrl(value.strip())
+            if (url.scheme == "https" and url.username is None and url.password is None
+                    and url.path in (None, "/") and url.query is None and url.fragment is None
+                    and "@" not in value):
+                return str(url).rstrip("/")
+        except ValueError:
+            pass
+        raise ValidationError.from_exception_data("Settings", [{
+            "type": "value_error", "loc": (), "input": None,
+            "ctx": {"error": ValueError("CONSOLE_BASE_URL requiere un origen HTTPS sin credenciales")},
+        }], hide_input=True)
+
+    @field_validator("pairing_pepper")
+    @classmethod
+    def validate_pairing_pepper(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value().strip()
+        if secret and len(secret) < 32:
+            raise ValidationError.from_exception_data("Settings", [{
+                "type": "value_error",
+                "loc": ("PAIRING_PEPPER",),
+                "input": None,
+                "ctx": {"error": ValueError("PAIRING_PEPPER debe tener al menos 32 caracteres")},
+            }], hide_input=True)
+        return SecretStr(secret)
+
+    @field_validator("consent_policy_version", mode="before")
+    @classmethod
+    def normalize_consent_policy_version(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_spike(self):
+        if not self.spike_enabled:
+            return self
+
+        missing = []
+        if self.spike_app_id is None:
+            missing.append("SPIKE_APP_ID")
+        if len(self.spike_api_key.get_secret_value().strip()) < 16:
+            missing.append("SPIKE_API_KEY (mínimo 16 caracteres)")
+        if len(self.spike_webhook_secret.get_secret_value().strip()) < 32:
+            missing.append("SPIKE_WEBHOOK_SECRET (mínimo 32 caracteres)")
+        try:
+            url = HttpUrl(self.spike_api_base_url)
+            secure_url = url.scheme == "https" and not (
+                url.username or url.password or url.query is not None or url.fragment is not None
+            )
+        except ValueError:
+            secure_url = False
+        if not secure_url:
+            missing.append("SPIKE_API_BASE_URL (HTTPS sin credenciales, consulta ni fragmento)")
+        if self.db_echo:
+            missing.append("DB_ECHO=false (protección de datos de salud)")
+        if missing:
+            # Un error de modelo puede incluir todas las variables de entrada.
+            raise ValidationError.from_exception_data("Settings", [{
+                "type": "value_error",
+                "loc": ("SPIKE_ENABLED",),
+                "input": None,
+                "ctx": {"error": ValueError("Spike requiere " + ", ".join(missing))},
+            }], hide_input=True)
+        self.spike_api_base_url = str(url)
+        return self
+
+    @field_validator("news_bridge_key")
+    @classmethod
+    def validate_news_bridge_key(cls, value):
+        if value.get_secret_value() and len(value.get_secret_value()) < 32:
+            raise ValueError("NEWS_BRIDGE_KEY debe tener al menos 32 caracteres")
+        return value
+
+    terms_version: str = Field(default="", max_length=64)
+    terms_url: HttpUrl | None = None
+
+    @field_validator("terms_url")
+    @classmethod
+    def secure_terms_url(cls, value):
+        if value is not None and (value.scheme != "https" or value.username or value.password):
+            raise ValueError("TERMS_URL debe usar HTTPS sin credenciales")
+        return value
 
     # --- Base de datos ---
     # Formato async de SQLAlchemy: postgresql+asyncpg://user:pass@host:port/db
@@ -43,7 +158,6 @@ class Settings(BaseSettings):
     nvidia_api_key: str = ""
     # Render Free bloquea los puertos SMTP habituales; correo vía HTTPS.
     email_enabled: bool = False
-    mobile_only_onboarding: bool = False
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
     app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"

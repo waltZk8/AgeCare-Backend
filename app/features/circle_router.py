@@ -1,18 +1,20 @@
 """Chat y acceso al círculo: cada operación valida membresía en servidor."""
+import logging
 import secrets
 import hashlib
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query, BackgroundTasks, Request
+from fastapi import APIRouter, Depends, Query, BackgroundTasks, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import select, update, func
+from sqlalchemy import delete, select, update, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
-from app.core.rate_limit import simple_rate_limit
-from app.features.email_confirmation import is_mobile, token_digest
+from app.core.rate_limit import simple_rate_limit, check_rate_limit
+from app.features.email_confirmation import token_digest
+from app.features.elder_pairing import cancel_active_pairing, require_pairing_owner, revoke_elder_sessions
 from app.models.circle import CircleInvitation, CircleMessage, CircleAttachment
 from app.models.enums import RoleType
 from app.models.patient_member import PatientMember
@@ -24,6 +26,7 @@ from app.features.invitation_delivery import send_invitation
 from app.features.push import notify_members, notify_user
 
 router = APIRouter(tags=["circle"])
+logger = logging.getLogger("agecare.invitations")
 
 async def member(db: AsyncSession, patient_id: UUID, user: User, owner=False,lock=False):
     if lock:
@@ -59,6 +62,31 @@ async def members(patient_id: UUID, db: AsyncSession = Depends(get_db), user: Us
     rows = await db.execute(select(User.full_name, PatientMember.role, PatientMember.is_owner).join(PatientMember, PatientMember.user_id == User.id).where(PatientMember.patient_id == patient_id).order_by(User.full_name))
     return {"items": [{"full_name":name,"role":role.value,"is_owner":owner} for name,role,owner in rows.all()]}
 
+
+@router.delete("/patients/{patient_id}/members/elder", status_code=204)
+async def remove_elder(
+    patient_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+):
+    await require_pairing_owner(db, patient_id, user, lock=True)
+    rows = (await db.execute(select(PatientMember.id, PatientMember.user_id).where(
+        PatientMember.patient_id == patient_id,
+        PatientMember.role == RoleType.ELDER,
+        PatientMember.is_owner.is_(False),
+    ).limit(2))).all()
+    if not rows:
+        raise not_found()
+    if len(rows) != 1:
+        raise AppError(409, "ELDER_ALREADY_LINKED", "Hay más de un adulto mayor vinculado a la ficha.")
+    target = rows[0]
+    await db.scalar(select(User.id).where(User.id == target.user_id).with_for_update(of=User))
+    now = datetime.now(timezone.utc)
+    await revoke_elder_sessions(db, target.user_id, now)
+    await cancel_active_pairing(db, patient_id, now)
+    await db.execute(delete(PatientMember).where(PatientMember.id == target.id))
+    await db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/patients/{patient_id}/invitations", status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=5, window_seconds=60))])
 async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:BackgroundTasks, request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     require_capability(await member(db, patient_id, user, owner=True,lock=True), 'circle.invite')
@@ -73,15 +101,14 @@ async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:
         existing_member = await db.scalar(select(PatientMember.id).where(PatientMember.patient_id == patient_id, PatientMember.user_id == existing_user.id))
         if existing_member:
             raise AppError(409, 'ALREADY_MEMBER', 'Esta cuenta ya forma parte del círculo.')
-    token = f'{secrets.randbelow(10**12):012d}' if is_mobile(request) else secrets.token_urlsafe(32)
+    token = f'{secrets.randbelow(10**12):012d}' if request.headers.get('X-AgeCare-Client') == 'mobile' else secrets.token_urlsafe(32)
     expiry = datetime.now(timezone.utc) + timedelta(days=7)
     await db.execute(update(CircleInvitation).where(CircleInvitation.patient_id==patient_id,func.lower(CircleInvitation.email)==payload.email.casefold(),CircleInvitation.accepted_at.is_(None)).values(expires_at=datetime.now(timezone.utc)))
     invitation=CircleInvitation(patient_id=patient_id,created_by=user.id,email=payload.email,role=payload.role,token_hash=token_digest(token),expires_at=expiry)
     db.add(invitation)
     await db.commit()
     patient = await db.get(Patient, patient_id)
-    settings = get_settings()
-    url = '' if settings.mobile_only_onboarding else str(settings.app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
+    url = str(get_settings().app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
     delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, token, url)
     invitation.delivery_status=delivery
     invitation.last_sent_at=datetime.now(timezone.utc)
@@ -100,7 +127,7 @@ async def invitation_list(patient_id:UUID,page:int=Query(1,ge=1),db:AsyncSession
 @router.post('/invitations/preview',dependencies=[Depends(simple_rate_limit(max_requests=10,window_seconds=60))])
 async def preview_invitation(payload:AcceptRequest,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
     require_confirmed(user)
-    row=await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash==token_digest(payload.token),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at>datetime.now(timezone.utc)))
+    row=await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash==token_digest(payload.token),CircleInvitation.accepted_at.is_(None),CircleInvitation.declined_at.is_(None),CircleInvitation.expires_at>datetime.now(timezone.utc)))
     if row is None or row.email.casefold()!=user.email.casefold():
         raise AppError(400,'INVALID_INVITATION','La invitación no es válida para esta cuenta o ya venció.')
     patient=await db.scalar(select(Patient).where(Patient.id==row.patient_id,Patient.archived_at.is_(None)))
@@ -112,18 +139,48 @@ async def preview_invitation(payload:AcceptRequest,db:AsyncSession=Depends(get_d
 @router.post("/invitations/accept", dependencies=[Depends(simple_rate_limit(max_requests=10, window_seconds=60))])
 async def accept(payload: AcceptRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     require_confirmed(user)
-    now = datetime.now(timezone.utc)
-    candidate=await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash==token_digest(payload.token)))
-    if candidate is None or candidate.email.casefold()!=user.email.casefold():
-        raise AppError(400, 'INVALID_INVITATION', 'La invitación no es válida para esta cuenta o ya venció.')
-    if payload.expected_patient_id is not None and payload.expected_patient_id!=candidate.patient_id:raise AppError(409,'INVITATION_CONTEXT_CHANGED','La invitación cambió. Revisa nuevamente la persona y el círculo.')
-    active=await db.scalar(select(Patient.id).where(Patient.id==candidate.patient_id,Patient.archived_at.is_(None)).with_for_update())
-    if active is None:raise AppError(409,'PATIENT_ARCHIVED','Esta ficha está archivada. El responsable debe restaurarla antes de incorporar integrantes.')
+    candidate = await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash == token_digest(payload.token)))
+    return await _accept_invitation(db, user, candidate, expected_patient_id=payload.expected_patient_id)
+
+
+def _unavailable_invitation(by_id: bool):
+    if by_id:
+        return not_found()
+    return AppError(400, 'INVALID_INVITATION', 'La invitación no es válida para esta cuenta o ya venció.')
+
+
+def _belongs_to(invitation: CircleInvitation, user: User) -> bool:
+    # Preserve the existing token flow's casefold comparison (no implicit trim).
+    return invitation.email.casefold() == user.email.casefold() and invitation.role == user.profile_role
+
+
+def _pending(invitation: CircleInvitation) -> bool:
+    expiry = invitation.expires_at.replace(tzinfo=invitation.expires_at.tzinfo or timezone.utc)
+    return invitation.accepted_at is None and invitation.declined_at is None and expiry > datetime.now(timezone.utc)
+
+
+async def _accept_invitation(db: AsyncSession, user: User, candidate: CircleInvitation | None,
+                             *, by_id=False, expected_patient_id=None):
+    if candidate is None or candidate.email.casefold() != user.email.casefold():
+        raise _unavailable_invitation(by_id)
+    if by_id and (not _belongs_to(candidate, user) or not _pending(candidate)):
+        raise _unavailable_invitation(True)
+    if expected_patient_id is not None and expected_patient_id != candidate.patient_id:
+        raise AppError(409, 'INVITATION_CONTEXT_CHANGED', 'La invitación cambió. Revisa nuevamente la persona y el círculo.')
+    # All acceptance paths lock patient -> user -> invitation, including competing elders.
+    active = await db.scalar(select(Patient.id).where(Patient.id == candidate.patient_id, Patient.archived_at.is_(None)).with_for_update())
+    if active is None:
+        raise AppError(409, 'PATIENT_ARCHIVED', 'Esta ficha está archivada. El responsable debe restaurarla antes de incorporar integrantes.')
     await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
-    invitation = await db.scalar(select(CircleInvitation).where(CircleInvitation.token_hash == token_digest(payload.token),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at > now).with_for_update())
+    invitation = await db.scalar(select(CircleInvitation).where(
+        CircleInvitation.id == candidate.id, CircleInvitation.accepted_at.is_(None),
+        CircleInvitation.declined_at.is_(None), CircleInvitation.expires_at > datetime.now(timezone.utc)
+    ).with_for_update().execution_options(populate_existing=True))
     if invitation is None or invitation.email.casefold() != user.email.casefold():
-        raise AppError(400, "INVALID_INVITATION", "La invitación no es válida para esta cuenta o ya venció.")
+        raise _unavailable_invitation(by_id)
     if invitation.role != user.profile_role:
+        if by_id:
+            raise _unavailable_invitation(True)
         raise AppError(409, 'INVITATION_PROFILE_MISMATCH', 'Esta invitación corresponde a otro perfil. Inicia sesión con la cuenta y el perfil que fueron invitados.')
     if invitation.role == RoleType.ELDER:
         await db.scalar(select(Patient.id).where(Patient.id == invitation.patient_id).with_for_update())
@@ -135,13 +192,77 @@ async def accept(payload: AcceptRequest, db: AsyncSession = Depends(get_db), use
     if existing:
         raise AppError(409, "ALREADY_MEMBER", "Ya perteneces a este círculo. Tu rol actual se conserva.")
     db.add(PatientMember(patient_id=invitation.patient_id,user_id=user.id,role=invitation.role,is_owner=False))
-    invitation.accepted_at = now
+    invitation.accepted_at = datetime.now(timezone.utc)
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
         raise AppError(409, "ALREADY_MEMBER", "Ya perteneces a este círculo.")
+    logger.info("invitation_accepted invitation_id=%s patient_id=%s user_id=%s", invitation.id, invitation.patient_id, user.id)
     return {"patient_id":invitation.patient_id,"role":invitation.role.value}
+
+def _invitation_limit(max_requests: int, *, per_id=False):
+    ip_limit = simple_rate_limit(max_requests=max_requests, window_seconds=60)
+
+    async def dependency(request: Request, user: User = Depends(get_current_user)):
+        require_confirmed(user)
+        await ip_limit(request)
+        route = request.scope['route'].path
+        # User bucket caps ID rotation; additional ID bucket caps retries of one invitation.
+        check_rate_limit((request.method, route, str(user.id)), max_requests, 60)
+        if per_id:
+            check_rate_limit((request.method, route, str(user.id), str(request.path_params['invitation_id'])), max_requests, 60)
+    return dependency
+
+
+@router.get('/invitations/pending', dependencies=[Depends(_invitation_limit(20))])
+async def pending_invitations(response: Response, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    require_confirmed(user)
+    # casefold in Python preserves exactly the token flow's Unicode semantics.
+    rows = await db.stream(select(CircleInvitation.id, CircleInvitation.email,
+        CircleInvitation.role, CircleInvitation.expires_at,
+        Patient.full_name.label('patient_name'), User.full_name.label('responsible_name'))
+        .join(Patient, Patient.id == CircleInvitation.patient_id)
+        .join(User, User.id == CircleInvitation.created_by)
+        .where(CircleInvitation.accepted_at.is_(None), CircleInvitation.declined_at.is_(None),
+               CircleInvitation.expires_at > datetime.now(timezone.utc), CircleInvitation.role == user.profile_role,
+               Patient.archived_at.is_(None))
+        .order_by(CircleInvitation.expires_at.asc(), CircleInvitation.id.asc())
+        .execution_options(yield_per=100))
+    items = []
+    try:
+        async for invitation in rows:
+            if _belongs_to(invitation, user):
+                items.append({'invitation_id': invitation.id, 'patient_name': invitation.patient_name,
+                              'responsible_name': invitation.responsible_name, 'role': invitation.role.value,
+                              'expires_at': invitation.expires_at})
+                if len(items) == 10:
+                    break
+    finally:
+        await rows.close()
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'items': items}
+
+
+@router.post('/invitations/{invitation_id}/accept', dependencies=[Depends(_invitation_limit(20, per_id=True))])
+async def accept_invitation_by_id(invitation_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    require_confirmed(user)
+    candidate = await db.get(CircleInvitation, invitation_id)
+    return await _accept_invitation(db, user, candidate, by_id=True)
+
+
+@router.post('/invitations/{invitation_id}/decline', dependencies=[Depends(_invitation_limit(20, per_id=True))])
+async def decline_invitation(invitation_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    require_confirmed(user)
+    invitation = await db.scalar(select(CircleInvitation).where(CircleInvitation.id == invitation_id)
+        .with_for_update().execution_options(populate_existing=True))
+    if invitation is None or not _belongs_to(invitation, user) or not _pending(invitation):
+        raise not_found()
+    invitation.declined_at = datetime.now(timezone.utc)
+    await db.commit()
+    logger.info("invitation_declined invitation_id=%s user_id=%s", invitation.id, user.id)
+    return {'invitation_id': invitation.id}
+
 
 @router.get("/patients/{patient_id}/messages")
 async def messages(patient_id: UUID, page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):

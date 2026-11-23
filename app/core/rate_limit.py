@@ -24,7 +24,7 @@ from app.core.exceptions import rate_limited
 
 # Método + ruta parametrizada + IP: cada endpoint conserva su propia ventana.
 # La ruta parametrizada evita evadir el límite cambiando el ID del paciente.
-_hits: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+_hits: dict[tuple[str, ...], list[float]] = defaultdict(list)
 
 
 def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
@@ -37,15 +37,16 @@ def simple_rate_limit(max_requests: int = 5, window_seconds: int = 60):
         client_ip = request.client.host if request.client else "unknown"
         route_path = getattr(request.scope.get("route"), "path", request.url.path)
         bucket = (request.method, route_path, client_ip)
-        now = time.monotonic()
-        window_start = now - window_seconds
-
-        # Descarta timestamps fuera de la ventana deslizante.
-        recent = [t for t in _hits[bucket] if t > window_start]
-        if len(recent) >= max_requests:
-            raise rate_limited()
-
-        recent.append(now)
-        _hits[bucket] = recent
+        check_rate_limit(bucket, max_requests, window_seconds)
 
     return _dependency
+
+
+def check_rate_limit(bucket: tuple[str, ...], max_requests: int, window_seconds: int) -> None:
+    """Consume a process-local bucket; callers supply only opaque IDs or IPs."""
+    now = time.monotonic()
+    recent = [t for t in _hits[bucket] if t > now - window_seconds]
+    if len(recent) >= max_requests:
+        raise rate_limited()
+    recent.append(now)
+    _hits[bucket] = recent

@@ -7,7 +7,9 @@ Ejecutar en desarrollo local con:
 Ver README.md para la guía completa de instalación (Postgres local, entorno
 virtual, variables de entorno y migraciones).
 """
+import asyncio
 import logging
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,13 +19,28 @@ from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
+from app.integrations.console_client import configured
+from app.integrations.console_sync import run_periodically
 
 logging.basicConfig(level=logging.INFO)
 
 settings = get_settings()
 log_email_configuration(settings, source="startup")
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(run_periodically()) if configured() else None
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title=settings.app_name,
     description=(
         "API REST de AgeCare — Suite de cuidado de adultos mayores. "

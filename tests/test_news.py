@@ -1,0 +1,283 @@
+"""Offline HTTP contract for manual news curation, using synthetic SQLite data."""
+import sqlite3
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import JSON, text
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+
+from app.main import app
+from app.core.config import Settings
+from app.core.database import Base, get_db
+from app.core.rate_limit import _hits
+from app.core.security import create_access_token, hash_password
+from app.models.patient import Patient
+from app.models.product import RefreshSession
+from app.models.user import User
+from app.models.enums import RoleType
+
+sqlite3.register_adapter(uuid.UUID, str)
+
+RAW_TABLES = """
+CREATE TABLE news_items (
+    id TEXT PRIMARY KEY,
+    title VARCHAR(160) NOT NULL,
+    summary VARCHAR(300) NOT NULL,
+    source_name VARCHAR(120) NOT NULL,
+    source_url VARCHAR(2048) NOT NULL UNIQUE CHECK (source_url LIKE 'https://%'),
+    published_at TIMESTAMP NOT NULL,
+    category TEXT NOT NULL CHECK (category IN (
+        'ciencia','naturaleza','cultura','comunidad','innovacion','salud_bienestar','otros')),
+    locale TEXT NOT NULL DEFAULT 'es',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','published','rejected')),
+    is_test BOOLEAN NOT NULL DEFAULT false,
+    provider TEXT NOT NULL DEFAULT 'manual',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    approved_at TIMESTAMP
+)
+"""
+FIXTURE_KEY = "fixture-news-bridge-key-at-least-32-chars"
+BRIDGE = "/api/v1/news/bridge/items"
+FEED = "/api/v1/content/news"
+
+
+class NewsTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.password = hash_password("Synthetic123!")
+
+    async def asyncSetUp(self):
+        _hits.clear()
+        self.original = {key: Patient.__table__.c[key].type for key in ("conditions", "extra")}
+        for key in self.original:
+            Patient.__table__.c[key].type = JSON()
+        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with self.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+            await connection.execute(text(RAW_TABLES))
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+
+        async def database():
+            async with self.sessions() as db:
+                try:
+                    yield db
+                except Exception:
+                    await db.rollback()
+                    raise
+
+        app.dependency_overrides[get_db] = database
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+        self.settings_patch = patch("app.features.news.get_settings", return_value=SimpleNamespace(
+            news_bridge_key=SecretStr(FIXTURE_KEY)))
+        self.settings_patch.start()
+        async with self.sessions() as db:
+            self.users = {}
+            for role in RoleType:
+                session_id = uuid4()
+                user = User(id=uuid4(), full_name="Cuenta ficticia " + role.value,
+                            email=role.value + "@example.com", password_hash=self.password,
+                            profile_role=role, email_verified=True)
+                db.add(user)
+                db.add(RefreshSession(id=uuid4(), family_id=session_id, user_id=user.id,
+                                     token_hash="fixture-hash-" + role.value,
+                                     expires_at=datetime.now(timezone.utc) + timedelta(days=1)))
+                self.users[role.value] = (user, session_id)
+            await db.commit()
+
+    async def asyncTearDown(self):
+        self.settings_patch.stop()
+        app.dependency_overrides.clear()
+        _hits.clear()
+        await self.client.aclose()
+        await self.engine.dispose()
+        for key, value in self.original.items():
+            Patient.__table__.c[key].type = value
+
+    def headers(self, role="elder"):
+        user, session_id = self.users[role]
+        return {"Authorization": "Bearer " + create_access_token(user.id, session_id)}
+
+    def payload(self, **overrides):
+        values = dict(title="Una biblioteca abre su jardín comunitario",
+                      summary="Vecinos comparten libros y actividades al aire libre.",
+                      source_name="Fuente ficticia", source_url="https://example.com/noticia",
+                      published_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+                      category="comunidad")
+        values.update(overrides)
+        return values
+
+    async def create_item(self, **overrides):
+        return await self.client.post(BRIDGE, json=self.payload(**overrides),
+                                      headers={"X-Agecare-News-Key": FIXTURE_KEY})
+
+    async def transition(self, item_id, status):
+        return await self.client.post(f"{BRIDGE}/{item_id}/status", json={"status": status},
+                                      headers={"X-Agecare-News-Key": FIXTURE_KEY})
+
+    async def publish(self, **overrides):
+        created = await self.create_item(**overrides)
+        self.assertEqual(created.status_code, 201, created.text)
+        item_id = created.json()["id"]
+        for status in ("approved", "published"):
+            response = await self.transition(item_id, status)
+            self.assertEqual(response.status_code, 200, response.text)
+        return item_id
+
+    async def feed(self, **params):
+        return await self.client.get(FEED, params=params, headers=self.headers())
+
+    async def test_draft_not_visible(self):
+        created = await self.create_item()
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["status"], "draft")
+        self.assertEqual((await self.feed()).json()["items"], [])
+
+    async def test_published_visible_with_exact_public_fields(self):
+        item_id = await self.publish()
+        response = await self.feed()
+        self.assertEqual(response.status_code, 200)
+        item = response.json()["items"][0]
+        self.assertEqual(item["id"], item_id)
+        self.assertEqual(set(item), {"id", "title", "summary", "source_name", "source_url", "published_at", "category"})
+
+    async def test_approved_not_visible_and_timestamp_recorded(self):
+        item_id = (await self.create_item()).json()["id"]
+        self.assertEqual((await self.transition(item_id, "approved")).status_code, 200)
+        self.assertEqual((await self.feed()).json()["items"], [])
+        listed = await self.client.get(BRIDGE, params={"status": "approved"},
+                                       headers={"X-Agecare-News-Key": FIXTURE_KEY})
+        self.assertIsNotNone(listed.json()["items"][0]["approved_at"])
+
+    async def test_is_test_never_visible(self):
+        await self.publish(is_test=True)
+        self.assertEqual((await self.feed()).json()["items"], [])
+
+    async def test_rejected_not_visible(self):
+        item_id = await self.publish()
+        self.assertEqual((await self.transition(item_id, "rejected")).status_code, 200)
+        self.assertEqual((await self.feed()).json()["items"], [])
+
+    async def test_feed_requires_token(self):
+        self.assertEqual((await self.client.get(FEED)).status_code, 401)
+
+    async def test_caregiver_and_doctor_forbidden(self):
+        for role in ("caregiver", "doctor"):
+            with self.subTest(role=role):
+                self.assertEqual((await self.client.get(FEED, headers=self.headers(role))).status_code, 403)
+
+    async def test_elder_and_family_allowed(self):
+        for role in ("elder", "family"):
+            with self.subTest(role=role):
+                self.assertEqual((await self.client.get(FEED, headers=self.headers(role))).status_code, 200)
+
+    async def test_limit_bounds(self):
+        for limit in (0, 51):
+            self.assertEqual((await self.feed(limit=limit)).status_code, 422)
+        for limit in (1, 50):
+            self.assertEqual((await self.feed(limit=limit)).status_code, 200)
+
+    async def test_order_limit_and_locale(self):
+        older = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        await self.publish(source_url="https://example.com/old", published_at=older)
+        newest = await self.publish(source_url="https://example.com/new")
+        await self.publish(source_url="https://example.com/pt", locale="pt")
+        self.assertEqual([i["id"] for i in (await self.feed(limit=1)).json()["items"]], [newest])
+        self.assertEqual(len((await self.feed()).json()["items"]), 2)
+        self.assertEqual(len((await self.feed(locale="pt")).json()["items"]), 1)
+
+    async def test_bridge_missing_wrong_and_unconfigured_key(self):
+        for configured, supplied in ((FIXTURE_KEY, ""), (FIXTURE_KEY, "incorrecta"), ("", FIXTURE_KEY), ("short", "short")):
+            with self.subTest(configured=bool(configured), supplied=bool(supplied)), patch(
+                "app.features.news.get_settings", return_value=SimpleNamespace(news_bridge_key=SecretStr(configured))
+            ):
+                headers = {"X-Agecare-News-Key": supplied} if supplied else {}
+                responses = [await self.client.get(BRIDGE, headers=headers),
+                             await self.client.post(BRIDGE, json=self.payload(), headers=headers),
+                             await self.client.post(f"{BRIDGE}/{uuid4()}/status", json={"status": "approved"}, headers=headers)]
+                self.assertEqual([r.status_code for r in responses], [401, 401, 401])
+
+    async def test_bridge_lists_drafts_by_default_and_filters_status(self):
+        draft = (await self.create_item()).json()["id"]
+        await self.publish(source_url="https://example.com/published")
+        response = await self.client.get(BRIDGE, headers={"X-Agecare-News-Key": FIXTURE_KEY})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([i["id"] for i in response.json()["items"]], [draft])
+        self.assertEqual(response.json()["items"][0]["provider"], "manual")
+        invalid = await self.client.get(BRIDGE, params={"status": "bogus"}, headers={"X-Agecare-News-Key": FIXTURE_KEY})
+        self.assertEqual(invalid.status_code, 422)
+
+    async def test_invalid_and_repeated_transitions_conflict(self):
+        item_id = (await self.create_item()).json()["id"]
+        self.assertEqual((await self.transition(item_id, "published")).status_code, 409)
+        for target in ("approved", "published", "rejected"):
+            self.assertEqual((await self.transition(item_id, target)).status_code, 200)
+            self.assertEqual((await self.transition(item_id, target)).status_code, 409)
+        self.assertEqual((await self.transition(item_id, "approved")).status_code, 409)
+
+    async def test_draft_and_approved_can_be_rejected(self):
+        for intermediate in (None, "approved"):
+            item_id = (await self.create_item(source_url=f"https://example.com/{intermediate}")).json()["id"]
+            if intermediate:
+                self.assertEqual((await self.transition(item_id, intermediate)).status_code, 200)
+            self.assertEqual((await self.transition(item_id, "rejected")).status_code, 200)
+
+    async def test_unknown_item_is_404(self):
+        self.assertEqual((await self.transition(str(uuid4()), "approved")).status_code, 404)
+
+    async def test_unsafe_urls_rejected(self):
+        urls = ["http://example.com/x", "https://localhost/x", "https://localhost./x",
+                "https://10.2.3.4/x", "https://169.254.169.254/x", "https://127.0.0.1/x",
+                "https://[::1]/x", "https://[fc00::1]/x", "https://[fe80::1]/x",
+                "https://user:pass@example.com/x", "https://example.com:8443/x",
+                "https://2130706433/x", "https://0x7f000001/x", "https://127.1/x",
+                "https://[::ffff:127.0.0.1]/x", "https://example.com\\@10.0.0.1/x"]
+        for source_url in urls:
+            with self.subTest(source_url=source_url):
+                response = await self.create_item(source_url=source_url)
+                self.assertEqual(response.status_code, 422, response.text)
+
+    async def test_blocked_words_in_title_and_summary(self):
+        for field in ("title", "summary"):
+            for value in ("Alarma urgente", "Violencia en la ciudad", "CURA MILAGROSA", "Cura: milagrosa", "Publicidad patrocinada", "Compra ahora con descuento"):
+                with self.subTest(field=field, value=value):
+                    self.assertEqual((await self.create_item(**{field: value})).status_code, 422)
+
+    async def test_duplicate_canonical_url_conflicts(self):
+        created = await self.create_item(source_url="https://EXAMPLE.com:443/a/../noticia#parte")
+        self.assertEqual(created.status_code, 201)
+        duplicate = await self.create_item(source_url="https://example.com/noticia#otra")
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(duplicate.json()["error"]["code"], "NEWS_DUPLICATE")
+
+    async def test_query_parameters_preserved(self):
+        for article in (1, 2):
+            self.assertEqual((await self.create_item(source_url=f"https://example.com/?article={article}")).status_code, 201)
+
+    async def test_invalid_lengths_category_date_and_extra_fields(self):
+        for values in ({"summary": "x" * 301}, {"title": "x" * 161}, {"source_name": "x" * 121},
+                       {"title": " "}, {"category": "politica"}, {"status": "published"},
+                       {"provider": "ai"}, {"is_test": "false"}, {"locale": "es; DROP TABLE"},
+                       {"published_at": "2020-01-01T00:00:00"},
+                       {"published_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}):
+            with self.subTest(values=values):
+                self.assertEqual((await self.create_item(**values)).status_code, 422)
+
+    async def test_bridge_rate_limit(self):
+        for _ in range(30):
+            response = await self.client.get(BRIDGE, headers={"X-Agecare-News-Key": FIXTURE_KEY})
+            self.assertEqual(response.status_code, 200)
+        self.assertEqual((await self.client.get(BRIDGE, headers={"X-Agecare-News-Key": FIXTURE_KEY})).status_code, 429)
+
+    def test_setting_requires_minimum_length_when_configured(self):
+        fixtures = dict(_env_file=None, database_url="postgresql+asyncpg://fixture:fixture@localhost/fixture",
+                        jwt_secret="synthetic-jwt-secret-at-least-32-characters")
+        for key in ("", FIXTURE_KEY):
+            self.assertEqual(Settings(**fixtures, news_bridge_key=key).news_bridge_key.get_secret_value(), key)
+        with self.assertRaises(ValidationError):
+            Settings(**fixtures, news_bridge_key="short")
