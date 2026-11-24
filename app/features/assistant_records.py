@@ -32,6 +32,22 @@ def routine_question(text):
     return any(word in value for word in ('rutina', 'actividad', 'agenda', 'que tengo', 'que hay para')) and not any(word in value for word in ('control', 'medicamento', 'dosis'))
 
 
+APP_HELP = (
+    re.compile(r'\bcomo\s+(?:se\s+)?(?:invit|agreg|anad|comparto|escane|uso|usa|funciona|entro|'
+               r'ingres|cambio|recuper|cierro|abro|activ|configur|vinculo|conect|encuentro|veo)'),
+    re.compile(r'\bdonde\s+(?:esta|estan|veo|encuentro|aparece|puedo|se\s+ve|queda)'),
+    re.compile(r'\bpara\s+que\s+(?:sirve|es)\b'),
+    re.compile(r'\b(?:qr|codigo\s+(?:de\s+)?(?:invitacion|familiar|vinculacion|acceso)|invitacion|'
+               r'contrasena|iniciar\s+sesion|cerrar\s+sesion|apartado|pestana|boton|menu)\b'),
+)
+
+
+def app_help_question(text):
+    """Preguntas de uso de la aplicación: se responden sin enviar la ficha."""
+    value = normalize(text)
+    return any(pattern.search(value) for pattern in APP_HELP)
+
+
 def records_answer(context, question):
     """None reserva la consulta para Nemotron; respuestas concretas usan registros."""
     text = normalize(question)

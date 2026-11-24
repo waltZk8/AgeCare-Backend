@@ -2,6 +2,7 @@
 from collections import Counter
 from typing import NamedTuple
 from itertools import zip_longest
+from urllib.parse import urlsplit
 import asyncio
 import logging
 
@@ -10,9 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import AsyncSessionLocal
-from app.features.news import NewsInput, editorial_blocked, insert_draft, transition_status
+from app.features.news import NewsInput, editorial_blocked, insert_draft, transition_status, valid_emoji
 from app.integrations.gemini_client import classify_with_status
-from app.integrations.rss_client import fetch_feed
+from app.integrations.rss_client import fetch_feed, fetch_og_image
 
 logger = logging.getLogger(__name__)
 
@@ -91,13 +92,17 @@ async def _ingest_cycle(db: AsyncSession, settings: Settings, *, transport=None)
             draft = NewsInput(title=row["title_es"], summary=row["summary_es"], category=row["category"],
                               source_name=item["source_name"], source_url=item["source_url"],
                               published_at=item["published_at"], image_url=item["image_url"],
-                              image_credit=item["image_credit"])
+                              image_credit=item["image_credit"], emoji=row.get("emoji"))
             if any(b"\0" in value.encode("utf-8") for value in draft.model_dump().values()
                    if isinstance(value, str)):
                 continue
         except (ValueError, KeyError, OverflowError):
             continue
         accepted.append((draft, settings.news_auto_publish and positivity >= 4))
+
+    pending = [draft for draft, _ in accepted[:count] if not draft.image_url][:8]
+    for draft, image in zip(pending, await article_images([draft.source_url for draft in pending], transport)):
+        draft.image_url = image
 
     published = 0
     created = 0
@@ -123,6 +128,70 @@ async def _ingest_cycle(db: AsyncSession, settings: Settings, *, transport=None)
     logger.info("Noticias publicadas=%d borradores=%d descartadas=%d",
                 published, created - published, original_count - len(accepted))
     return CycleResult(created)
+
+
+async def article_images(urls, transport):
+    semaphore = asyncio.Semaphore(3)
+
+    async def lookup(url):
+        async with semaphore:
+            return await fetch_og_image(url, transport)
+
+    return await asyncio.gather(*(lookup(url) for url in urls))
+
+
+async def backfill_published(db: AsyncSession, settings: Settings, *, transport=None):
+    async with db.begin():
+        rows = (await db.execute(text(
+            "SELECT id,title,summary,source_name,source_url,image_url,emoji FROM news_items "
+            "WHERE status='published' AND is_test=false AND (image_url IS NULL OR emoji IS NULL) "
+            "ORDER BY published_at DESC,id DESC LIMIT 20"
+        ))).mappings().all()
+    missing_images = [row for row in rows if row["image_url"] is None]
+    images = dict(zip((row["id"] for row in missing_images), await article_images(
+        [row["source_url"] for row in missing_images], transport)))
+    # Older publications may have an inline RSS photo but no social metadata.
+    unresolved = {row["source_url"]: row["id"] for row in missing_images if not images[row["id"]]}
+    credits = {}
+    if unresolved:
+        hosts = {urlsplit(url).hostname for url in unresolved}
+        for feed in settings.news_rss_feeds.split(","):
+            if urlsplit(feed).hostname not in hosts:
+                continue
+            for item in await fetch_feed(feed, transport):
+                item_id = unresolved.get(item["source_url"])
+                if item_id is not None and item["image_url"] and not images[item_id]:
+                    images[item_id] = item["image_url"]
+                    credits[item_id] = item["image_credit"]
+    missing_emoji = [row for row in rows if row["emoji"] is None]
+    emojis = {}
+    if missing_emoji and settings.gemini_api_key.get_secret_value():
+        numbered = [dict(index=i, title=row["title"], description=row["summary"])
+                    for i, row in enumerate(missing_emoji)]
+        result = await classify_with_status(settings, numbered, transport)
+        decisions = [row for row in result.items if isinstance(row, dict) and type(row.get("index")) is int
+                     and 0 <= row["index"] < len(numbered)]
+        counts = Counter(row["index"] for row in decisions)
+        for decision in decisions:
+            index = decision["index"]
+            if counts[index] == 1 and decision.get("include") is True:
+                emojis[missing_emoji[index]["id"]] = valid_emoji(decision.get("emoji"))
+    updated = 0
+    async with db.begin():
+        for row in rows:
+            image, emoji = images.get(row["id"]), emojis.get(row["id"])
+            if not (image or emoji):
+                continue
+            changed = await db.execute(text(
+                "UPDATE news_items SET image_credit=CASE WHEN image_url IS NULL AND :has_image "
+                "THEN COALESCE(image_credit,:credit) ELSE image_credit END, "
+                "image_url=COALESCE(image_url,:image), emoji=COALESCE(emoji,:emoji) "
+                "WHERE id=:id AND status='published' AND is_test=false "
+                "AND ((image_url IS NULL AND :has_image) OR (emoji IS NULL AND :has_emoji)) RETURNING id"
+            ), dict(id=row["id"], image=image, emoji=emoji, credit=credits.get(row["id"]) or f"Imagen: {row['source_name']}"[:160],
+                    has_image=bool(image), has_emoji=bool(emoji)))
+            updated += changed.scalar_one_or_none() is not None
+    return {"examined": len(rows), "updated": updated}
 
 
 async def run_news_periodically(settings: Settings) -> None:

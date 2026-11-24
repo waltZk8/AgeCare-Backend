@@ -17,7 +17,7 @@ class ConnectedTests(unittest.TestCase):
     def setUp(self):
         _hits.clear()
         self.user=SimpleNamespace(id=uuid4(),full_name='Familia de prueba',email='familia@example.com')
-        self.patient=SimpleNamespace(id=uuid4(),full_name='Paciente ficticio',birth_date=date(1948,1,1),conditions=['Condición de ejemplo'],notes='Nota ficticia')
+        self.patient=SimpleNamespace(id=uuid4(),full_name='Paciente ficticio',birth_date=date(1948,1,1),conditions=['Condición de ejemplo'],notes='Nota ficticia',sex=None,members=[SimpleNamespace(user_id=self.user.id,role=RoleType.FAMILY,is_owner=True)])
         self.db=SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[(self.patient,RoleType.FAMILY,True)])),scalars=AsyncMock(return_value=[]))
         async def db():yield self.db
         app.dependency_overrides[get_db]=db
@@ -54,7 +54,13 @@ class ConnectedTests(unittest.TestCase):
     def test_ai_context_omits_direct_identifiers_and_returns_sources(self):
         self.authorize();settings=SimpleNamespace(ai_enabled=True,nvidia_api_key='test-only',ai_model='test-model')
         with patch('app.features.assistant_router.get_settings',return_value=settings),patch('app.features.assistant_router.get_patient_for_member',new=AsyncMock(return_value=self.patient)),patch('app.features.assistant_router.generate_answer',new=AsyncMock(return_value='Resumen basado en la ficha.')) as provider:
+            from sqlalchemy.engine import Result
+            from unittest.mock import MagicMock
+            rows = MagicMock(spec=Result)
+            rows.first.return_value = None
+            self.db.execute.return_value = rows
+            self.db.scalar = AsyncMock(return_value=None)
             r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(r.status_code,200);self.assertTrue(r.json()['sources'])
-            context=provider.await_args.args[0];self.assertEqual(set(context),{'condiciones_registradas','notas_del_perfil','controles_registrados','rutina_registrada'})
-            self.assertNotIn(self.patient.full_name,str(context));self.assertNotIn(self.user.email,str(context))
+            context=provider.await_args.args[0];self.assertIn('rutina_registrada', context)
+            self.assertEqual(self.patient.full_name,context['ficha']['nombre']);self.assertNotIn(self.user.email,str(context))

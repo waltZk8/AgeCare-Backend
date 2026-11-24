@@ -122,12 +122,13 @@ def normalize_photo(raw: bytes) -> bytes:
                 image = ImageOps.exif_transpose(source).convert('RGB')
                 image.thumbnail((1200, 1200))
                 image.info.clear()
-                output = io.BytesIO()
-                image.save(output, format='JPEG', quality=78)
-                result = output.getvalue()
-                if len(result) > MAX_STORED_BYTES:
-                    raise ValueError('encoded_size')
-                return result
+                for edge in (1200, 900, 640):
+                    image.thumbnail((edge, edge))
+                    output = io.BytesIO()
+                    image.save(output, format='JPEG', quality=78)
+                    if output.tell() <= MAX_STORED_BYTES:
+                        return output.getvalue()
+                raise ValueError('encoded_size')
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise AppError(422, 'INVALID_PHOTO', 'Usa una foto JPEG, PNG o WebP estática de hasta 12 megapíxeles.')
 

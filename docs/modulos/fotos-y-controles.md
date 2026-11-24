@@ -4,6 +4,8 @@
 
 Incremento del 15 de octubre de 2026. Walter eligió registrar controles con fecha y notas, sin archivos. Las fotos familiares sí se cargan y se comparten entre cuentas autorizadas.
 
+El diagnóstico y la verificación local del 24 de noviembre se encuentran en el [informe F1 de fotos y urgencias](f1-fotos-colores.md).
+
 ## Contratos
 
 - GET/POST `/api/v1/patients/{patient_id}/controls`: fechas y notas; listado paginado de 20 y máximo 200 registros por círculo.
@@ -18,9 +20,10 @@ Incremento del 15 de octubre de 2026. Walter eligió registrar controles con fec
 
 | Operación | Familia | Cuidador | Médico | Adulto mayor | Cuenta ajena |
 |---|---|---|---|---|---|
-| Ver controles y fotos del círculo | Sí | Sí | Sí | Sí | No |
+| Ver controles del círculo | Sí | Sí | Sí | Sí | No |
+| Ver fotos del círculo | Sí | Sí | No | Sí | No |
 | Crear/editar/eliminar fecha y notas de control | Sí | Sí | Sí | No | No |
-| Publicar foto familiar | Sí | No | No | No | No |
+| Publicar foto familiar | Sí | Sí | No | No | No |
 | Eliminar foto | Autor o responsable | No | No | No | No |
 
 La autorización se valida contra la membresía, no contra el perfil elegido al registrarse. Un control es una fecha con notas; no crea una prescripción, una notificación ni una tarea de administración de medicamentos.
