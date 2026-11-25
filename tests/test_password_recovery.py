@@ -20,6 +20,7 @@ from app.models.password_reset import PasswordResetCode
 from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 from app.models.product import PushSubscription, RefreshSession
+from app.models.mobile_notices import DeviceToken
 from app.models.user import User
 
 
@@ -33,7 +34,7 @@ class PasswordRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(_hits.clear)
         engine = create_async_engine("sqlite+aiosqlite://", hide_parameters=True)
         self.addAsyncCleanup(engine.dispose)
-        tables = [model.__table__ for model in (User, Patient, PatientMember, RefreshSession, PushSubscription, PasswordResetCode)]
+        tables = [model.__table__ for model in (User, Patient, PatientMember, RefreshSession, PushSubscription, DeviceToken, PasswordResetCode)]
         async with engine.begin() as conn:
             with (patch.object(Patient.__table__.c.conditions, "type", JSON()),
                   patch.object(Patient.__table__.c.extra, "type", JSON())):

@@ -43,8 +43,9 @@ from app.features.shared_care import router as shared_care_router
 api_v1_router.include_router(shared_care_router)
 from app.features.marketplace import router as marketplace_router
 api_v1_router.include_router(marketplace_router)
-from app.features.routine import router as routine_router
+from app.features.routine import router as routine_router, reminders_router
 api_v1_router.include_router(routine_router)
+api_v1_router.include_router(reminders_router)
 from app.features.circle_overview import router as circle_overview_router
 api_v1_router.include_router(circle_overview_router)
 from app.features.professional_assets import router as professional_assets_router
@@ -53,6 +54,8 @@ from app.features.notifications import router as notifications_router
 from app.features.push import router as push_router
 api_v1_router.include_router(notifications_router)
 api_v1_router.include_router(push_router)
+from app.features.help_alerts import router as help_alerts_router
+api_v1_router.include_router(help_alerts_router)
 
 from app.features.chat_attachments import router as chat_attachments_router
 api_v1_router.include_router(chat_attachments_router)

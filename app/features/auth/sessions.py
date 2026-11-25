@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError, unauthorized
 from app.core.security import create_access_token, create_refresh_token, decode_payload, TokenType, TokenPayloadError
 from app.models.product import RefreshSession, PushSubscription
+from app.models.mobile_notices import DeviceToken
 from app.models.user import User
 
 COOKIE = 'agecare_refresh'
@@ -101,6 +102,7 @@ async def refresh(db,token,request,explicit=False,expected_user_id=None,expected
         require_context(row,expected_user_id,expected_session_id)
     if row.used_at is not None:
         await db.execute(delete(PushSubscription).where(PushSubscription.family_id==family))
+        await db.execute(delete(DeviceToken).where(DeviceToken.family_id == family))
         await db.execute(update(RefreshSession).where(RefreshSession.family_id==family).values(revoked_at=now))
         await db.commit()
         raise unauthorized('La sesión se invalidó por reutilización. Inicia sesión nuevamente.')
@@ -130,6 +132,7 @@ async def revoke(db, token, request, explicit=False):
             raise AppError(403, 'SESSION_ORIGIN_MISMATCH', 'Cierra la sesión desde el mismo sitio.')
     await db.execute(update(RefreshSession).where(RefreshSession.family_id==row.family_id).values(revoked_at=datetime.now(timezone.utc)))
     await db.execute(delete(PushSubscription).where(PushSubscription.family_id==row.family_id))
+    await db.execute(delete(DeviceToken).where(DeviceToken.family_id == row.family_id))
     await db.commit()
 
 
@@ -147,6 +150,7 @@ async def revoke_access(db,access,request):
             raise AppError(403,'SESSION_ORIGIN_MISMATCH','Cierra la sesión desde el mismo sitio.')
         await db.execute(update(RefreshSession).where(RefreshSession.family_id==family,RefreshSession.user_id==user_id).values(revoked_at=datetime.now(timezone.utc)))
         await db.execute(delete(PushSubscription).where(PushSubscription.family_id==family,PushSubscription.user_id==user_id))
+        await db.execute(delete(DeviceToken).where(DeviceToken.family_id == family, DeviceToken.user_id == user_id))
         await db.commit()
     return family
 

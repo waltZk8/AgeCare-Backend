@@ -22,6 +22,7 @@ from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock  #
 from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage  # noqa: F401
 from app.models.routine import RoutineActivity  # noqa: F401
 from app.models.product import RefreshSession, ProfessionalAsset, NoticeRead, PushSubscription  # noqa: F401
+from app.models.mobile_notices import DeviceToken, HelpAlert  # noqa: F401
 
 __all__ = ["User", "Patient", "PatientMember"]
 

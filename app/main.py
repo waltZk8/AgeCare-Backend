@@ -30,6 +30,9 @@ log_email_configuration(settings, source="startup")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.features.fcm import get_sender
+
+    get_sender()
     tasks = []
     if configured():
         tasks.append(asyncio.create_task(run_periodically()))
