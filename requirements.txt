@@ -23,6 +23,7 @@ greenlet==3.5.6
 
 # --- Seguridad ---
 pyjwt==2.15.0
+cryptography==50.0.2
 passlib[argon2]==1.7.4
 argon2-cffi==25.1.0
 

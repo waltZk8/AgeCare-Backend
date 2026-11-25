@@ -18,6 +18,8 @@ from app.models.shared_care import CareControl
 from app.models.routine import RoutineActivity
 from app.models.marketplace import CareInquiry, InquiryMessage
 from app.models.product import NoticeRead
+from app.models.mobile_notices import HelpAlert
+from app.features.help_alerts import HELP_RECIPIENT_ROLES
 
 router=APIRouter(prefix='/notifications',tags=['notifications'])
 
@@ -42,6 +44,19 @@ async def feed(db,user):
         if routine_ids:
             routine=await db.scalars(select(RoutineActivity).where(RoutineActivity.patient_id.in_(routine_ids),or_(RoutineActivity.created_at>=since,(RoutineActivity.scheduled_at>=now-timedelta(minutes=15))&(RoutineActivity.scheduled_at<=now+timedelta(hours=1))),RoutineActivity.completed_at.is_(None)).order_by(RoutineActivity.scheduled_at).limit(30))
             for row in routine:add(f'routine:{row.id}:{row.version}','Actividad pendiente en tu rutina','routine',row.created_at,row.patient_id)
+    help_ids = [patient.id for m, patient in memberships if m.role in HELP_RECIPIENT_ROLES]
+    if help_ids:
+        help_alerts = await db.scalars(select(HelpAlert).where(
+            HelpAlert.patient_id.in_(help_ids), HelpAlert.author_id != user.id, HelpAlert.created_at >= since,
+        ).order_by(HelpAlert.created_at.desc()).limit(30))
+        for row in help_alerts:
+            add(f"help:{row.id}", "Pidieron ayuda en tu círculo", "chat", row.created_at, row.patient_id)
+        completions = await db.scalars(select(RoutineActivity).where(
+            RoutineActivity.patient_id.in_(help_ids), RoutineActivity.completed_by != user.id,
+            RoutineActivity.completed_at >= since,
+        ).order_by(RoutineActivity.completed_at.desc()).limit(30))
+        for row in completions:
+            add(f"done:{row.id}:{row.version}", "Actividad realizada", "routine", row.completed_at, row.patient_id)
     if user.profile_role in (RoleType.FAMILY,RoleType.CAREGIVER):
         messages=await db.scalars(select(InquiryMessage).join(CareInquiry,CareInquiry.id==InquiryMessage.inquiry_id).where(or_(CareInquiry.family_id==user.id,CareInquiry.caregiver_id==user.id),InquiryMessage.author_id!=user.id,InquiryMessage.created_at>=since).order_by(InquiryMessage.created_at.desc()).limit(20))
         for row in messages:add('inquiry:'+str(row.id),'Nueva respuesta en tus consultas','marketplace',row.created_at)

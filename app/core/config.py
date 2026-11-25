@@ -220,6 +220,7 @@ class Settings(WearableSimulatorSettings):
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
     app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"
+    fcm_service_account_json: SecretStr = SecretStr("")
     push_enabled: bool = False
     push_public_key: str = ''
     push_private_key: SecretStr = SecretStr('')

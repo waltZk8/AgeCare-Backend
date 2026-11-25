@@ -19,13 +19,40 @@ from app.core.capabilities import require_capability, capabilities
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.routine import RoutineActivity
+from app.models.shared_care import CareControl
 from app.models.user import User
 
 with files('tzdata.zoneinfo').joinpath('America', 'Santiago').open('rb') as zone_file:
     SANTIAGO = ZoneInfo.from_file(zone_file, key='America/Santiago')
 UTC = timezone.utc
 router = APIRouter(prefix='/patients/{patient_id}/activities', tags=['routine'])
+reminders_router = APIRouter(prefix='/patients/{patient_id}/reminders', tags=['routine'])
 EDITORS = (RoleType.FAMILY, RoleType.CAREGIVER)
+
+
+@reminders_router.get('')
+async def reminder_times(patient_id: UUID, response: Response, db=Depends(get_db), user=Depends(get_current_user)):
+    membership = await member(db, patient_id, user)
+    if membership.role not in (RoleType.ELDER, RoleType.FAMILY, RoleType.CAREGIVER):
+        raise forbidden()
+    now = datetime.now(UTC)
+    limit = now + timedelta(days=7)
+    day = now.astimezone(SANTIAGO).date()
+    response.headers['Cache-Control'] = 'private, no-store'
+    activities = []
+    if 'routine.read' in capabilities(membership):
+        activities = list(await db.scalars(select(RoutineActivity.scheduled_at).where(
+            RoutineActivity.patient_id == patient_id,
+            RoutineActivity.completed_at.is_(None),
+            RoutineActivity.scheduled_at > now, RoutineActivity.scheduled_at <= limit,
+        ).order_by(RoutineActivity.scheduled_at).limit(60)))
+    controls = await db.scalars(select(CareControl.control_date).where(
+        CareControl.patient_id == patient_id,
+        CareControl.control_date.between(day, day + timedelta(days=7)),
+    ).order_by(CareControl.control_date).limit(200))
+    dates = [datetime.combine(date, time(9), tzinfo=SANTIAGO).astimezone(UTC) for date in controls]
+    return {'times': sorted([*(utc(instant) for instant in activities),
+                             *(instant for instant in dates if now < instant <= limit)])[:60]}
 
 
 def local_instant(day, clock):
@@ -157,7 +184,8 @@ async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivitySt
     row.completed_by = user.id if payload.status == 'done' else None
     row.version += 1
     await db.commit()
-    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
+    background_tasks.add_task(notify_members, patient_id, user.id, 'routine.read',
+                              'activity_done' if payload.status == 'done' else 'update')
     return dto(row,membership,user)
 
 

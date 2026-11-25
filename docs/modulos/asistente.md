@@ -74,8 +74,10 @@ revela el prompt de sistema ni claves.
 ## Emergencias
 
 Ante una urgencia el asistente indica llamar al 131 (ambulancia) o al 133
-(Carabineros), o consultar al médico. «Necesito ayuda» de la aplicación prepara
-un mensaje para el círculo y no es un servicio de emergencia.
+(Carabineros), o consultar al médico. En Android, «Necesito ayuda» activa una
+alarma local tras confirmación e intenta avisar a la familia y a los cuidadores.
+También permite abrir el marcador o preparar un mensaje en Familia. AgeCare
+no es un servicio de emergencias.
 
 ## Pendiente de revisión
 

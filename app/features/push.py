@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 from functools import partial
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ import anyio
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
 from app.api.deps import get_current_user
 from app.core.database import get_db, AsyncSessionLocal
 from app.core.config import get_settings
@@ -23,6 +25,9 @@ from app.models.product import PushSubscription, RefreshSession
 from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.patient import Patient
+from app.models.enums import RoleType
+from app.models.mobile_notices import DeviceToken
+from app.features.fcm import active_sessions, deliver_mobile, get_sender
 
 router=APIRouter(prefix='/notifications/push',tags=['push'])
 logger=logging.getLogger('agecare.push')
@@ -66,7 +71,70 @@ class Subscription(BaseModel):
 @router.get('/config')
 async def config(response:Response,user=Depends(get_current_user)):
     settings=get_settings();response.headers['Cache-Control']='private, no-store'
-    return {'enabled':settings.push_enabled and bool(settings.push_public_key) and bool(settings.push_private_key.get_secret_value()),'public_key':settings.push_public_key}
+    return {'enabled':settings.push_enabled and bool(settings.push_public_key) and bool(settings.push_private_key.get_secret_value()),'public_key':settings.push_public_key,'mobile_enabled':get_sender() is not None}
+
+
+class DeviceRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=16, max_length=4096, pattern=r"^[A-Za-z0-9_:.\-]+$", repr=False)
+    platform: Literal["android"]
+
+
+async def _lock_mobile_session(db, request, user_id):
+    try:
+        claims = decode_payload(request.headers.get("authorization", "").removeprefix("Bearer "), TokenType.ACCESS)
+        family = UUID(claims["sid"])
+    except (TokenPayloadError, KeyError, ValueError):
+        raise unauthorized("Vuelve a iniciar sesión para administrar los avisos.") from None
+    await db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+    active = await db.scalar(select(RefreshSession.id).where(
+        RefreshSession.family_id == family, RefreshSession.user_id == user_id,
+        *active_sessions(datetime.now(timezone.utc)),
+    ).limit(1).with_for_update())
+    if active is None:
+        raise unauthorized("Vuelve a iniciar sesión para administrar los avisos.")
+    return family
+
+
+@router.post("/devices", dependencies=[Depends(simple_rate_limit(max_requests=15, window_seconds=60))])
+async def register_device(payload: DeviceRegistration, request: Request, db=Depends(get_db), user=Depends(get_current_user)):
+    if get_sender() is None:
+        raise AppError(503, "MOBILE_PUSH_NOT_CONFIGURED", "Los avisos del teléfono todavía no están habilitados.")
+    digest = hashlib.sha256(payload.token.encode()).hexdigest()
+    user_id = user.id
+    for attempt in range(2):
+        family = await _lock_mobile_session(db, request, user_id)
+        row = await db.scalar(select(DeviceToken).where(DeviceToken.token_hash == digest).with_for_update())
+        if row is None or row.user_id != user_id:
+            old_devices = list(await db.scalars(select(DeviceToken.id).where(
+                DeviceToken.user_id == user_id,
+            ).order_by(DeviceToken.updated_at.desc(), DeviceToken.id.desc()).offset(4)))
+            if old_devices:
+                await db.execute(delete(DeviceToken).where(DeviceToken.id.in_(old_devices)))
+        if row is None:
+            row = DeviceToken(token_hash=digest)
+            db.add(row)
+        row.user_id = user_id
+        row.family_id = family
+        row.platform = payload.platform
+        row.token = payload.token
+        row.updated_at = datetime.now(timezone.utc)
+        try:
+            await db.commit()
+            return {"registered": True}
+        except IntegrityError:
+            await db.rollback()
+            if attempt:
+                raise AppError(409, "DEVICE_REGISTRATION_CHANGED", "El registro cambió. Intenta nuevamente.") from None
+
+
+@router.delete("/devices", status_code=204)
+async def unregister_device(request: Request, db=Depends(get_db), user=Depends(get_current_user)):
+    family = await _lock_mobile_session(db, request, user.id)
+    await db.execute(delete(DeviceToken).where(
+        DeviceToken.user_id == user.id, DeviceToken.family_id == family,
+    ))
+    await db.commit()
 
 
 @router.post('/subscriptions',dependencies=[Depends(simple_rate_limit(max_requests=5,window_seconds=60))])
@@ -120,7 +188,7 @@ def deliver(row):
             ttl=3600,timeout=5,requests_session=client)
 
 
-async def notify_user(user_id):
+async def _notify_web(user_id):
     if not get_settings().push_enabled:
         return
     try:
@@ -142,14 +210,34 @@ async def notify_user(user_id):
         logger.warning('push_background_unavailable')
 
 
-async def notify_members(patient_id,exclude_user_id,capability):
-    if not get_settings().push_enabled:
+async def notify_user(user_id, category="update"):
+    if get_sender() is not None:
+        try:
+            async with AsyncSessionLocal() as db:
+                await deliver_mobile(db, [user_id], category)
+                await db.commit()
+        except Exception:
+            logger.warning("fcm_background_unavailable")
+    await _notify_web(user_id)
+
+
+async def notify_members(patient_id,exclude_user_id,capability, category="update"):
+    if not get_settings().push_enabled and get_sender() is None:
         return
     try:
         async with AsyncSessionLocal() as db:
             rows=await db.scalars(select(PatientMember).join(Patient,Patient.id==PatientMember.patient_id).where(Patient.archived_at.is_(None),PatientMember.patient_id==patient_id,PatientMember.user_id!=exclude_user_id).limit(100))
-            ids=[r.user_id for r in rows if capability in capabilities(r)]
+            members = [r for r in rows if capability in capabilities(r)]
+            ids = [r.user_id for r in members]
+            if get_sender() is not None:
+                try:
+                    mobile_ids = [r.user_id for r in members if category != "activity_done"
+                                  or r.role in (RoleType.FAMILY, RoleType.CAREGIVER)]
+                    await deliver_mobile(db, mobile_ids, category)
+                    await db.commit()
+                except Exception:
+                    logger.warning("fcm_circle_unavailable")
         for user_id in ids:
-            await notify_user(user_id)
+            await _notify_web(user_id)
     except Exception:
         logger.warning('push_circle_unavailable')
