@@ -144,6 +144,17 @@ class SharedCareTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(listing['items'][0]['can_delete'])
         self.assertEqual((await self.client.post(self.path+'/photos',headers=self.headers('outsider'),json={'caption':'No permitido','image_base64':base64.b64encode(picture()).decode()})).status_code,403)
 
+    async def test_detailed_camera_jpeg_fits_storage_after_normalization(self):
+        from random import Random
+        image = Image.frombytes('RGB', (1200, 1200), Random(42).randbytes(1200 * 1200 * 3))
+        source = io.BytesIO()
+        image.save(source, format='JPEG', quality=90)
+        self.assertLess(len(source.getvalue()), 2 * 1024 * 1024)
+        response = await self.upload(raw=source.getvalue())
+        self.assertEqual(response.status_code, 201, response.text)
+        read = await self.client.get(self.path+'/photos/'+response.json()['photo_id'], headers=self.headers('elder'))
+        self.assertLessEqual(len(base64.b64decode(read.json()['image_base64'])), 512 * 1024)
+
     async def test_invalid_images_and_body_limit(self):
         self.assertEqual((await self.upload(raw=b'<svg onload="alert(1)"></svg>')).status_code,422)
         self.assertEqual((await self.upload(raw=picture((4000,4000)))).status_code,422)

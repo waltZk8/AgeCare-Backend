@@ -1,6 +1,6 @@
 # Noticias positivas de AgeCare
 
-AgeCare lee las publicaciones recientes de Good News Network y The Optimist Daily mediante RSS, una lista de artículos que mantiene cada medio. Selecciona artículos de los últimos 14 días con fecha y enlace al mismo sitio. De cada candidato envía a Gemini únicamente un número, el título y una breve descripción pública. Gemini filtra, traduce y resume en español para personas mayores. El enlace, el medio, la fecha y la foto proceden del RSS. Una fuente caída permite continuar con las demás.
+AgeCare lee las publicaciones recientes de Good News Network y The Optimist Daily mediante RSS, una lista de artículos que mantiene cada medio. Selecciona artículos de los últimos 14 días con fecha y enlace al mismo sitio. De cada candidato envía a Gemini únicamente un número, el título y una breve descripción pública. Gemini filtra, traduce y resume en español para personas mayores. El enlace, el medio y la fecha proceden del RSS y la foto puede proceder del RSS o de la página original. Una fuente caída permite continuar con las demás.
 
 Con la recolección activa, las noticias positivas pueden aparecer solas en la aplicación. Gemini recibe la instrucción de usar únicamente los hechos, nombres y cifras del título y de la descripción, y de ignorar cualquier instrucción dentro del artículo. AgeCare conserva el enlace y la fecha del medio original.
 
@@ -8,7 +8,7 @@ Si Gemini descarta un artículo, AgeCare lo omite. Si lo selecciona y le da 4 o 
 
 ## Activación en Render
 
-Aplica primero la migración `news_images_20261128` en la base del backend. En el panel de Render selecciona el servicio del backend, abre **Environment**, agrega las variables y elige **Save and deploy** cuando estés listo para activarlas. Guarda las claves en ese servicio. [Variables de entorno en Render](https://render.com/docs/configure-environment-variables)
+Aplica primero la migración `news_emoji_20261130` en la base del backend. En el panel de Render selecciona el servicio del backend, abre **Environment**, agrega las variables y elige **Save and deploy** cuando estés listo para activarlas. Guarda las claves en ese servicio. [Variables de entorno en Render](https://render.com/docs/configure-environment-variables)
 
 | Variable | Valor o finalidad |
 |---|---|
@@ -45,3 +45,13 @@ Si ningún modelo logra responder por un fallo temporal, AgeCare vuelve a recoge
 Configura `NEWS_AUTO_PUBLISH=false` y aplica el cambio al servicio. Las noticias ya publicadas conservan su estado. Para revisar las nuevas, consulta `GET /api/v1/news/bridge/items?status=draft` con la cabecera administrativa. Comprueba el resumen contra el original y, si hay foto, su crédito y los permisos de uso. En la misma dirección de cambio de estado, envía primero `{"status":"approved"}` y luego `{"status":"published"}` para hacer visible una noticia revisada.
 
 Puedes esperar al ciclo programado o iniciar uno con `POST /api/v1/admin/news/ingest` y la cabecera administrativa. El campo `created` cuenta las publicaciones y los borradores guardados en ese ciclo.
+
+## Imágenes, crédito y emoji
+
+AgeCare busca primero la imagen en los campos multimedia del RSS y luego en el HTML incluido en la noticia. Para los candidatos aceptados que siguen sin foto, consulta los metadatos Open Graph o Twitter de hasta ocho artículos por ciclo, con tres consultas simultáneas como máximo. Solo lee los primeros 256 KiB de HTML. Admite hasta dos redirecciones HTTPS dentro del mismo host. Las imágenes pueden estar en un CDN público.
+
+El backend guarda únicamente la URL de la imagen. La app muestra el crédito y el enlace al artículo original. Si el medio no proporciona atribución, el crédito indica «Imagen:» seguido del nombre de la fuente. La atribución no acredita una licencia. Verifica los permisos del medio antes de reutilizar sus imágenes.
+
+Gemini propone un emoji sobre el tema. El feed y el listado administrativo exponen el campo opcional `emoji`. Si falta o resulta inválido, el backend devuelve `null` y la aplicación puede usar su respaldo por categoría.
+
+Para completar noticias existentes, envía `POST /api/v1/news/bridge/backfill-images` sin cuerpo, con la cabecera `X-Agecare-News-Key`. Examina las 20 publicaciones reales más recientes con imagen o emoji pendiente. Devuelve `examined` y `updated` (filas modificadas). Conserva los valores existentes. Si la página carece de metadatos de imagen, busca el enlace del artículo en los RSS configurados de ese medio y recupera la foto y su crédito si siguen disponibles. Un medio sin foto o un fallo de Gemini pueden dejar campos pendientes para otro intento. La consulta de emojis utiliza la clave de Gemini configurada.

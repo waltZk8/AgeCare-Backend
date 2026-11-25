@@ -19,6 +19,7 @@ _PROPERTIES = {
     "include": {"type": "boolean"},
     "title_es": {"type": "string", "maxLength": 160},
     "summary_es": {"type": "string", "maxLength": 300},
+    "emoji": {"type": "string", "maxLength": 16},
     "category": {"type": "string", "enum": list(get_args(Category))},
 }
 _SCHEMA = {"type": "array", "items": {
@@ -69,7 +70,8 @@ async def classify_with_status(settings: Settings, candidates: list[dict], trans
         "mayores. Usa únicamente información presente en el título y la descripción recibidos. "
         "No inventes hechos ni añadas cifras o nombres nuevos. Puntúa positivity con un entero de 1 a 5: "
         "1 es negativa, 3 es neutra, 4 es positiva y 5 es claramente alegre sin ningún hecho negativo. "
-        "Usa hasta 160 caracteres para title_es y 300 para summary_es."
+        "Elige un solo emoji para el tema concreto (tiburón 🦈, superluna 🌙, planta o comida). "
+        "Si dudas, usa un emoji de la categoría. Usa hasta 160 caracteres para title_es y 300 para summary_es."
     )
     try:
         async with httpx.AsyncClient(
