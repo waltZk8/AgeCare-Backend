@@ -71,6 +71,8 @@ class PasswordRecoveryTests(unittest.IsolatedAsyncioTestCase):
         message = self.mail.await_args.args[1]
         self.assertEqual(message["to"], [{"email": self.email}])
         self.assertIn("15 minutos", message["textContent"])
+        self.assertNotIn("/conectado", message["textContent"])
+        self.assertNotIn("versión web", message["textContent"].casefold())
         return re.search(r"^([A-Za-z0-9_-]{32,128})$", message["textContent"], re.M)[1]
 
     async def reset(self, token, password=None):

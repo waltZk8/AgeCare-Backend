@@ -44,7 +44,7 @@ class PendingInvitationTests(unittest.IsolatedAsyncioTestCase):
         self.deliveries=[]
         async def delivery(user,url): self.deliveries.append((user.email,url)); return True
         self.mail_patch=patch('app.features.email_confirmation.send_confirmation_message',side_effect=delivery)
-        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com',app_public_url='https://agecare.example.com'))
+        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com'))
         self.mail_patch.start(); self.settings_patch.start()
         self.client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://testserver")
         async with self.sessions() as db:

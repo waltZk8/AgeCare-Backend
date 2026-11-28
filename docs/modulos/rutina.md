@@ -1,3 +1,5 @@
+> Registro histórico editado. Se omitieron pasajes que ya no aplican. Las evidencias conservadas mantienen su fecha y alcance.
+
 # Rutina compartida — 15 de octubre de 2026
 
 **Estado:** publicado mediante Backend #9 y Frontend #7. El total de 61 pruebas pertenece a esta entrega; no se atribuyen a main los resultados del borrador de pulsera. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
@@ -18,7 +20,7 @@ Prefijo `/api/v1/patients/{patient_id}/activities`:
 - PATCH `/{activity_id}/status`: status pending/done y versión actual.
 - DELETE `/{activity_id}?version=N`: solo editores. La versión rechaza modificaciones obsoletas; el cliente confirma antes de eliminar.
 
-Se guarda el instante UTC con zona en PostgreSQL. La interfaz y el contrato reconstruyen día/hora en America/Santiago, independientemente de la zona del navegador. Se rechazan horas inexistentes y repetidas del cambio de hora, horas con segundos y zonas arbitrarias. Se utiliza explícitamente [tzdata 2026.5](https://pypi.org/project/tzdata/2026.5/) para que Windows y Linux compartan las mismas reglas; mantener esta dependencia actualizada cuando cambien las reglas IANA.
+Se guarda el instante UTC con zona en PostgreSQL. El contrato reconstruye día/hora en America/Santiago. Se rechazan horas inexistentes y repetidas del cambio de hora, horas con segundos y zonas arbitrarias. Se utiliza explícitamente [tzdata 2026.5](https://pypi.org/project/tzdata/2026.5/) para que Windows y Linux compartan las mismas reglas; mantener esta dependencia actualizada cuando cambien las reglas IANA.
 
 El asistente consulta hasta 20 actividades del mismo paciente, desde el día de referencia hasta antes de siete días después. Recibe título, día, hora, notas acotadas y estado declarado. El contexto indica los límites y zona; no incluye identificadores añadidos ni acceso de escritura. No equivale a agenda completa ni garantiza avisos.
 
@@ -32,6 +34,6 @@ Primero desplegar backend y comprobar Alembic, Live, /ready y rutas nuevas. Desp
 
 61/61 pruebas Python: siete grupos nuevos cubren CRUD, autorización, conflictos, cumplimiento y permisos del Adulto mayor, reintentos, fechas/DST, límites de consulta, orden/paginación y contexto IA autorizado. SQLite efímera no demuestra concurrencia PostgreSQL. SQL PostgreSQL generado offline.
 
-QA local con interfaz, API y base efímeras reales entre Familia y Adulto mayor: crear, realizar, volver a pendiente, editar fecha/hora, leer desde otra cuenta, reingresar, cancelar/confirmar eliminación y limpiar al salir. Se verificaron también controles, fotos, voz sustituida y juegos previos. No se enviaron correos reales ni consultas NVIDIA. No se verificó teléfono físico o APK.
+En ese corte no se enviaron correos reales ni consultas NVIDIA. No se verificó teléfono físico o APK.
 
 Límites: sin recurrencias o recordatorios; sin historial inmutable de versiones ni auditoría clínica. Los editores pueden borrar registros. Antes de datos reales se necesita una política de retención, consentimiento y trazabilidad acordada con la empresa.

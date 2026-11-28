@@ -42,7 +42,7 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         self.deliveries=[]
         async def delivery(user,url): self.deliveries.append((user.email,url)); return True
         self.mail_patch=patch('app.features.email_confirmation.send_confirmation_message',side_effect=delivery)
-        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com',app_public_url='https://agecare.example.com'))
+        self.settings_patch=patch('app.features.email_confirmation.get_settings',return_value=SimpleNamespace(email_enabled=True,brevo_api_key=SecretStr('synthetic-not-live'),email_from='agecare@example.com'))
         self.mail_patch.start(); self.settings_patch.start()
         self.client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://testserver")
         async with self.sessions() as db:
@@ -116,7 +116,9 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         cooldown=await self.client.post('/api/v1/auth/confirmation-email',headers=self.headers(self.owner));self.assertEqual(cooldown.json()['confirmation_status'],'cooldown')
         async with self.sessions() as db:
             record=await db.scalar(select(EmailConfirmation));record.created_at=datetime.now(timezone.utc)-timedelta(minutes=2);record.expires_at=datetime.now(timezone.utc)-timedelta(minutes=1);await db.commit()
-        self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':old})).status_code,400)
+        expired = await self.client.post('/api/v1/auth/verify-email', json={'token': old})
+        self.assertEqual(expired.status_code, 400)
+        self.assertIn('código', expired.json()['error']['message'])
         await self.client.post('/api/v1/auth/confirmation-email',headers=self.headers(self.owner))
         new=self.deliveries[-1][1];self.assertNotEqual(old,new)
         self.assertEqual((await self.client.post('/api/v1/auth/verify-email',json={'token':old})).status_code,400)
@@ -166,12 +168,12 @@ class CircleEmailTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             self.assertIsNone(await db.scalar(select(PatientMember).where(PatientMember.user_id==self.caregiver.id)))
 
-    def test_branded_email_escapes_names_and_links(self):
-        rendered,plain=confirmation_email('<img src=x>','fixture-code','https://agecare.example.com')
+    def test_branded_email_escapes_names_and_includes_the_full_code(self):
+        rendered,plain=confirmation_email('<img src=x>','fixture-code')
         self.assertNotIn('Hola, <img',rendered);self.assertIn('Hola, &lt;img',rendered)
         for value in ['AgeCare','#3545b4','#ece7fa','fixture-code','Confirmar correo']:self.assertIn(value,rendered)
         self.assertIn('fixture-code', rendered)
-        self.assertIn('/conectado/#confirmar=fixture-code', plain)
+        self.assertIn('fixture-code', plain)
         self.assertIn('24 horas',plain)
 
     async def test_repeated_confirmation_cannot_confirm_the_authenticated_other_account(self):

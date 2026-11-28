@@ -1,43 +1,29 @@
 # Despliegue del backend en Render
 
-Configuración del piloto conectado, revisada documentalmente el 17/10/2026. El [render.yaml](../render.yaml) conserva una configuración de creación por Blueprint; el servicio existente puede tener variables privadas adicionales. No se presupone que sus valores actuales coincidan con los predeterminados del archivo.
+El [Blueprint](../render.yaml) define un servicio Python para `main`, con Python 3.12, plan Free y región Ohio. Instala `requirements.txt`, aplica Alembic antes de iniciar Uvicorn y comprueba `/ready`. Revisa por separado la configuración del servicio existente. El entorno del Blueprint conserva las rutas de documentación habilitadas.
 
-## Servicio
+## Variables por función
 
-- Repositorio: `waltZk8/AgeCare-Backend`; rama publicada: `main`.
-- Runtime: Python; raíz del repositorio.
-- Build: `pip install -r requirements.txt`.
-- Inicio: `python -m alembic upgrade head && python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
-- Comprobación de salud: `/ready`.
-- Base PostgreSQL: Neon, mediante asyncpg y TLS.
+| Función | Variables y uso |
+| --- | --- |
+| Servicio y base | `PYTHON_VERSION` selecciona el runtime. `DATABASE_URL` configura PostgreSQL, `DATABASE_SSL` controla TLS y `JWT_SECRET` firma los tokens. |
+| Entorno | `ENVIRONMENT` controla las rutas de documentación. `DEBUG` y `DB_ECHO` corresponden al diagnóstico. Mantén ambos desactivados con datos reales. `CORS_ORIGINS` enumera los orígenes autorizados. Usa orígenes explícitos, sin comodines. |
+| Correo | `EMAIL_ENABLED` activa el envío. `BREVO_API_KEY` autoriza la API HTTPS del proveedor y `EMAIL_FROM` identifica el remitente. |
+| Asistente | `AI_ENABLED` habilita el asistente. `NVIDIA_API_KEY` autoriza al proveedor, `AI_MODEL` selecciona el modelo y `AI_TIMEOUT_SECONDS` limita el tiempo total de espera. |
+| Noticias | `NEWS_BRIDGE_KEY` protege las operaciones de integración. `NEWS_INGEST_ENABLED` inicia la ingesta y `NEWS_AUTO_PUBLISH` permite la publicación automática. `GEMINI_API_KEY`, `GEMINI_MODEL` y `GEMINI_FALLBACK_MODEL` configuran Gemini. `NEWS_RSS_FEEDS` selecciona fuentes y `NEWS_INGEST_INTERVAL_HOURS`, `NEWS_INGEST_BATCH_SIZE` y `NEWS_INGEST_DAILY_CAP` ajustan la frecuencia y el volumen. |
+| Avisos | `FCM_SERVICE_ACCOUNT_JSON` habilita el envío móvil si la cuenta de servicio es válida. `PUSH_ENABLED`, `PUSH_PUBLIC_KEY`, `PUSH_PRIVATE_KEY` y `PUSH_SUBJECT` configuran Web Push de compatibilidad. `PUSH_SUBJECT` se deja vacío por defecto. Mientras esté vacío, Web Push queda deshabilitado y FCM se configura por separado. |
+| Vinculación QR | `ELDER_PAIRING_ENABLED` activa la vinculación, `ELDER_PAIRING_TTL_MINUTES` modifica la vigencia y `PAIRING_PEPPER` configura el secreto de los códigos. Si se omite, se deriva de `JWT_SECRET`. `ELDER_PAIRING_TRUST_FORWARDED_FOR` habilita el uso de la IP reenviada. |
+| Spike y simulación | `SPIKE_ENABLED` habilita Spike. `SPIKE_APP_ID`, `SPIKE_API_KEY`, `SPIKE_API_BASE_URL` y `SPIKE_WEBHOOK_SECRET` configuran el proveedor y la firma de sus webhooks. `CONSENT_POLICY_VERSION` identifica la política exigida para consentimiento. `WEARABLE_SIMULATOR_ENABLED` controla el simulador por separado. |
+| Consola y soporte | `CONSOLE_INTEGRATION_ENABLED` activa la sincronización, `CONSOLE_BASE_URL` configura su origen HTTPS, `ADMIN_INTEGRATION_TOKEN` autoriza a la consola y `CONSOLE_SYNC_INTERVAL_SECONDS` fija el intervalo. `SUPPORT_BRIDGE_KEY` autoriza el canal de soporte. `ADMIN_APP_NOTIFY_TOKEN` protege la entrada de avisos administrativos y `ADMIN_RATE_LIMIT_PER_MINUTE` limita esas solicitudes. |
+| Términos | `TERMS_VERSION` y `TERMS_URL` identifican el documento de términos que expone la API. |
 
-La configuración versionada usa plan Free y región Ohio. No cambiar planes ni aprovisionar servicios desde esta guía. Una migración fallida debe detener el inicio; no borrar tablas ni ejecutar un downgrade sobre datos existentes como solución automática.
+Los nombres y validaciones están en [config.py](../app/core/config.py). Configura las credenciales en el servicio de destino. El plazo de NVIDIA tiene un valor predeterminado de 60 segundos y admite de 10 a 120 segundos.
 
-## Variables privadas
+## Comprobar una publicación
 
-| Variable | Uso |
-|---|---|
-| `DATABASE_URL`, `DATABASE_SSL` | Conexión PostgreSQL; SSL habilitado en Neon |
-| `JWT_SECRET` | Secreto aleatorio de al menos 32 caracteres |
-| `ENVIRONMENT`, `DEBUG` | Entorno y diagnóstico; evitar depuración con datos sensibles |
-| `CORS_ORIGINS` | Orígenes concretos autorizados; no utilizar comodines |
-| `AI_ENABLED`, `AI_MODEL`, `NVIDIA_API_KEY` | Habilitación, identificador del modelo y credencial de NVIDIA |
-| `AI_TIMEOUT_SECONDS` | Espera total de IA, 60 s por defecto y rango 10–120 |
-| `EMAIL_ENABLED`, `BREVO_API_KEY`, `EMAIL_FROM` | Correo mediante API HTTPS y remitente habilitado en Brevo |
-| `APP_PUBLIC_URL` | Origen HTTPS de la web, sin ruta ni credenciales |
+1. Confirma la rama, la revisión y la base de destino. Revisa las dependencias de Alembic y protege la base antes de aplicar cambios.
+2. Revisa los logs de Alembic y Uvicorn. Si falla una migración, el comando del Blueprint detiene el arranque antes de Uvicorn. Identifica el error y el estado de la revisión aplicada antes de reintentar. Evita borrar tablas o hacer un downgrade sin revisar los datos, el respaldo y el efecto de la reversión.
+3. Cuando Render indique que el despliegue está activo, comprueba `/health` y `/ready`. Recorre las rutas afectadas con cuentas de prueba autorizadas y ajenas a la ficha antes de distribuir una APK que dependa del cambio.
+4. Si cambió el correo o FCM, revisa el diagnóstico de configuración y comprueba por separado la recepción en el destino de prueba. La aceptación del proveedor solo acredita que recibió la solicitud.
 
-Copiar nombres y formatos desde [config.py](../app/core/config.py) y [.env.example](../.env.example), completando también las variables de correo cuando corresponda. No mostrar valores privados en capturas.
-
-El modelo se define en el servidor; no se incluye una clave NVIDIA en la web. Para el identificador Nemotron contemplado por el código se desactiva el razonamiento extendido y se exige contenido final. Ver [assistant_router.py](../app/features/assistant_router.py). El contexto actual incluye ficha, hasta 20 controles y hasta 20 actividades de los próximos siete días; no equivale a una historia clínica completa.
-
-## Comprobación de una publicación
-
-1. Confirmar el PR, la rama y el commit que se desplegarán; revisar las migraciones y su dependencia.
-2. Esperar fin del despliegue y revisar logs de Alembic/Uvicorn, sin compartir secretos.
-3. Comprobar `/health` y `/ready`; luego rutas y recorridos afectados con cuentas ficticias autorizadas y ajenas.
-4. Para correo, revisar el diagnóstico de configuración y comprobar el mensaje realmente recibido. Una respuesta aceptada por Brevo no garantiza entrega en bandeja.
-5. Publicar la interfaz dependiente después de comprobar su API. El proxy de Vercel mantiene las consultas en el origen de la web.
-
-Recuperación de contraseña, revocación persistente, push y módulos clínicos completos siguen pendientes. Login, confirmación de correo, invitaciones, chat, fotos, controles, marketplace y rutina ya forman parte de la línea publicada. Consultar [estado y evidencia](estado-y-evidencia.md).
-
-Pulsera y Docker API/base permanecen en el [PR #10](https://github.com/waltZk8/AgeCare-Backend/pull/10) en borrador; esta revisión documental no los habilita.
+[Diagnóstico de correo](modulos/circulo-y-correo.md) · [Avisos Android](modulos/avisos.md) · [Noticias](news_gemini.md) · [Spike](spike.md)

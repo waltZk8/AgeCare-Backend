@@ -219,19 +219,11 @@ class Settings(WearableSimulatorSettings):
     email_enabled: bool = False
     brevo_api_key: SecretStr = SecretStr("")
     email_from: EmailStr | None = None
-    app_public_url: HttpUrl = "https://agecarevercelmvp.vercel.app"
     fcm_service_account_json: SecretStr = SecretStr("")
     push_enabled: bool = False
     push_public_key: str = ''
     push_private_key: SecretStr = SecretStr('')
-    push_subject: str = 'https://agecarevercelmvp.vercel.app'
-
-    @field_validator("app_public_url")
-    @classmethod
-    def public_origin_only(cls, value):
-        if value.scheme != "https" or value.username or value.password or value.query or value.fragment or value.path not in (None,"/"):
-            raise ValueError("APP_PUBLIC_URL debe ser un origen HTTPS sin ruta ni credenciales")
-        return value
+    push_subject: str = ""
 
     # --- CORS (web app / web admin futuras) ---
     cors_origins: list[str] = ["https://localhost"]  # ajustar en producción a dominios reales

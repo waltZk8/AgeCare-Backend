@@ -22,6 +22,6 @@ services:
       - key: DEBUG
         value: "false"
       - key: CORS_ORIGINS
-        value: '["https://agecarevercelmvp.vercel.app","https://localhost"]'
+        value: '["https://localhost"]'
       - key: AI_ENABLED
         value: "false"

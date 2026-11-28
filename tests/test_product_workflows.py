@@ -81,7 +81,7 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
             new_id=response.json()['patient_id']
             invitation=await self.client.post('/api/v1/patients/'+new_id+'/invitations',headers=self.headers(owner),json={'email':'newcaregiver@example.com','role':'caregiver'})
             self.assertEqual(invitation.status_code,201,invitation.text)
-            self.assertIn('#invitacion=',invitation.json()['invitation_url'])
+            self.assertNotIn('invitation_url', invitation.json())
         private=await self.client.get(self.path,headers=self.headers('b'))
         self.assertEqual(private.status_code,403)
         listed=await self.client.get('/api/v1/patients',headers=self.headers('b'))
@@ -114,6 +114,10 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()['delivery_status'],'sent')
         self.assertEqual(delivery.await_args.args[0],'newcaregiver@example.com')
         token=response.json()['token']
+        feed = await self.client.get('/api/v1/notifications', headers=self.headers('newcaregiver'))
+        invitation_notice = next(item for item in feed.json()['items'] if item['key'].startswith('invitation:'))
+        self.assertEqual(invitation_notice['title'], 'Tienes una invitación: revisa el código recibido')
+        self.assertNotIn(token, invitation_notice['title'])
         self.assertEqual((await self.client.post('/api/v1/invitations/accept',headers=self.headers('b'),json={'token':token})).status_code,400)
         self.assertEqual((await self.client.post('/api/v1/invitations/accept',headers=self.headers('newcaregiver'),json={'token':token})).status_code,200)
 
@@ -249,7 +253,10 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         keys={'p256dh':base64.urlsafe_b64encode(public).decode().rstrip('='),'auth':base64.urlsafe_b64encode(b'0123456789abcdef').decode().rstrip('=')}
         login=await self.client.post('/api/v1/auth/login',json={'email':'a@example.com','password':'Synthetic123!'})
         token=login.json()['access_token'];headers={'Authorization':'Bearer '+token}
-        settings=SimpleNamespace(push_enabled=True,push_private_key=SecretStr('synthetic-only'))
+        settings=SimpleNamespace(
+            push_enabled=True, push_private_key=SecretStr('synthetic-only'),
+            push_subject='mailto:push@example.invalid',
+        )
         with patch('app.features.push.get_settings',return_value=settings):
             for endpoint in ('http://127.0.0.1/x','https://localhost/x','https://fcm.googleapis.com.evil.test/x','https://fcm.googleapis.com:8080/x'):
                 response=await self.client.post('/api/v1/notifications/push/subscriptions',headers=headers,json={'endpoint':endpoint,'keys':keys})

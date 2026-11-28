@@ -61,7 +61,7 @@ async def feed(db,user):
         messages=await db.scalars(select(InquiryMessage).join(CareInquiry,CareInquiry.id==InquiryMessage.inquiry_id).where(or_(CareInquiry.family_id==user.id,CareInquiry.caregiver_id==user.id),InquiryMessage.author_id!=user.id,InquiryMessage.created_at>=since).order_by(InquiryMessage.created_at.desc()).limit(20))
         for row in messages:add('inquiry:'+str(row.id),'Nueva respuesta en tus consultas','marketplace',row.created_at)
     invitations=await db.scalars(select(CircleInvitation).join(Patient,Patient.id==CircleInvitation.patient_id).where(Patient.archived_at.is_(None),func.lower(CircleInvitation.email)==user.email.casefold(),CircleInvitation.accepted_at.is_(None),CircleInvitation.expires_at>now).limit(10))
-    for row in invitations:add('invitation:'+str(row.id),'Tienes una invitación: abre el enlace recibido','account',row.expires_at-timedelta(days=7))
+    for row in invitations:add('invitation:'+str(row.id),'Tienes una invitación: revisa el código recibido','account',row.expires_at-timedelta(days=7))
     if len(get_settings().support_bridge_key.get_secret_value()) >= 32:
         replies = await db.execute(
             text("SELECT id,replied_at FROM support_tickets WHERE user_id=:user_id AND replied_at>=:since ORDER BY replied_at DESC LIMIT 20"),

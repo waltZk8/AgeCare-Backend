@@ -1,10 +1,12 @@
+> Registro histórico editado. Se omitieron pasajes que ya no aplican. Las evidencias conservadas mantienen su fecha y alcance.
+
 > **Documento histórico.** Describe una entrega anterior; sus pendientes, pruebas e instrucciones no representan el estado actual. Consultar el [índice vigente](../README.md). Los enlaces históricos apuntan a la revisión conservada.
 
 # AgeCare — Backend (Hito 1 / MVP)
 
 ## Actualización: Neon, Render y preparación del asistente
 
-La integración actual incluye cuentas/perfiles, confirmación de correo, membresías/invitaciones, chat, controles y fotos del círculo. El marketplace añade perfiles voluntarios y consultas privadas Familia–Cuidador: ver [MARKETPLACE.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/MARKETPLACE.md). La web conectada usa esta API. [DEPLOY_RENDER.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/DEPLOY_RENDER.md) documenta infraestructura y límites; [FOTOS_Y_CONTROLES.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/FOTOS_Y_CONTROLES.md) describe la galería y controles. El resto de este README conserva el contexto del hito inicial; sus validaciones históricas no sustituyen las pruebas de los incrementos actuales.
+La integración actual incluye cuentas/perfiles, confirmación de correo, membresías/invitaciones, chat, controles y fotos del círculo. El marketplace añade perfiles voluntarios y consultas privadas Familia–Cuidador: ver [MARKETPLACE.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/MARKETPLACE.md). [DEPLOY_RENDER.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/DEPLOY_RENDER.md) documenta infraestructura y límites; [FOTOS_Y_CONTROLES.md](https://github.com/waltZk8/AgeCare-Backend/blob/1e281ca47c7bebadf2550142e6754ced1d16db67/FOTOS_Y_CONTROLES.md) describe la galería y controles. El resto de este README conserva el contexto del hito inicial; sus validaciones históricas no sustituyen las pruebas de los incrementos actuales.
 
 API REST de AgeCare construida con **FastAPI + SQLAlchemy 2 (async) + PostgreSQL + Alembic**,
 implementando el primer hito: fundaciones del proyecto, conexión a base de datos, y los
