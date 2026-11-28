@@ -1,52 +1,86 @@
-# AgeCare · API de coordinación del cuidado
+# AgeCare Backend
 
-Backend para coordinar a Familia, Cuidador, Médico y Adulto mayor mediante cuentas y círculos de cuidado con permisos por recurso.
+API para la app móvil AgeCare. Organiza fichas y círculos de apoyo para personas mayores, familiares, cuidadores y médicos. El servidor aplica permisos por cuenta y membresía del círculo.
 
-**Tecnologías:** Python · FastAPI · SQLAlchemy asíncrono · PostgreSQL · Alembic. Despliegue del piloto en Render y base de datos en Neon.
+## Disponible en la API
 
-## Funcionalidades integradas
+- Registro, inicio y cierre de sesión, confirmación y recuperación por código, invitaciones y vinculación asistida por QR.
+- Fichas y miembros del círculo, resumen, chat y adjuntos, fotos, actividades, controles, medicación y registro de tomas según el rol.
+- Bandeja de avisos, noticias, consultas entre familias y cuidadores, y asistente con contexto autorizado cuando se configura su proveedor.
+- Fase 2 del servidor incorporada a `main`. Incluye registro de dispositivos Android, envío FCM HTTP v1, pedido de ayuda, aviso de actividad realizada y consulta de próximas fechas para los recordatorios de la app. [Guía de avisos](docs/modulos/avisos.md)
 
-- Registro e inicio de sesión, perfiles declarados y confirmación de correo mediante Brevo.
-- Fichas básicas de personas mayores, membresías e invitaciones ligadas a destinatario y rol.
-- Chat textual persistente entre integrantes del mismo círculo.
-- Controles con fecha y notas, galería privada y actividades de rutina con horario de Santiago.
-- Marketplace: publicación voluntaria de cuidadores y consultas privadas con respuesta y estados.
-- Asistente mediante la API de NVIDIA: consulta ficha, controles y actividades autorizadas; no modifica registros.
+## Tecnología y estructura
 
-Elegir un perfil al registrarse no concede acceso a una ficha. El servidor verifica la membresía y los permisos en cada recurso. Aceptar disponibilidad en el marketplace no crea una membresía ni un contrato.
+Python, FastAPI y Uvicorn para la API, SQLAlchemy con asyncpg para PostgreSQL y Alembic para migraciones. El correo transaccional usa la API HTTPS de Brevo.
 
-## Estructura del repositorio
+| Ruta | Contenido |
+| --- | --- |
+| [app/](app/) | Arranque, API v1, configuración, modelos y módulos |
+| [alembic/](alembic/) | Migraciones de PostgreSQL |
+| [tests/](tests/) | Pruebas de API y servicios con datos ficticios |
+| [scripts/](scripts/) | Herramientas de desarrollo y QA local |
+| [docs/](docs/README.md) | Guías y alcance |
 
-```text
-app/
-  api/           Rutas y dependencias de autenticación
-  core/          Configuración, base de datos, seguridad y errores
-  features/      Autenticación, fichas, círculo, fotos, marketplace y rutina
-  models/        Modelo relacional
-alembic/         Migraciones de PostgreSQL
-tests/           Pruebas automatizadas de API y permisos
-scripts/         Herramientas de comprobación local
-docs/            Arquitectura, despliegue, módulos y antecedentes
+## Integraciones externas
+
+La API puede arrancar sin habilitar estos proveedores. Cada función depende de la configuración que le corresponde.
+
+| Integración | Estado y uso |
+| --- | --- |
+| Brevo | Envío opcional de confirmaciones, invitaciones y recuperación. El envío de códigos para altas nuevas requiere un remitente y credenciales válidos. [Correo](docs/modulos/circulo-y-correo.md) |
+| NVIDIA | El asistente se habilita con su configuración de servidor y usa el modelo para las consultas que lo requieren. [Asistente](docs/modulos/asistente.md) |
+| Gemini | La ingesta opcional de noticias usa Gemini a partir de fuentes RSS. Su activación es independiente de la consulta de las noticias ya publicadas. [Noticias](docs/news_gemini.md) |
+| FCM | Envío Android opcional, condicionado a `FCM_SERVICE_ACCOUNT_JSON` y al registro del dispositivo. La entrega real a un teléfono queda pendiente de verificar. [Avisos](docs/modulos/avisos.md) |
+| Spike | Vinculación e ingesta opcionales, condicionadas a la configuración del proveedor y al consentimiento. Queda pendiente la validación de un wearable real. [Spike](docs/spike.md) |
+
+## Desarrollo y pruebas
+
+Necesitas Python 3.12. Desde la raíz del backend, prepara el entorno y copia la plantilla para desarrollo local si todavía no tienes un `.env`.
+
+```powershell
+py -3.12 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
+& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-## Documentación
+El backend y Alembic cargan `.env` desde ese directorio. Guarda el valor recién generado en `JWT_SECRET`. Sustituye `DATABASE_URL` por la conexión local del servicio `db` de [Docker Compose](docker-compose.yml). Copia el usuario, la clave y el nombre de la base de `POSTGRES_USER`, `POSTGRES_PASSWORD` y `POSTGRES_DB` de ese servicio.
 
-- [Índice y alcance de las guías](docs/README.md)
-- [Arquitectura y tecnologías](docs/arquitectura.md)
-- [Estado, pruebas y pendientes](docs/estado-y-evidencia.md)
-- [Instalación local](docs/desarrollo-local.md)
-- [Despliegue en Render](docs/despliegue-render.md)
+```dotenv
+DATABASE_URL=postgresql+asyncpg://USUARIO:CLAVE@127.0.0.1:5432/BASE
+DATABASE_SSL=false
+ENVIRONMENT=development
+```
 
-## Correcciones del 26/10/2026
+Sustituye `USUARIO`, `CLAVE` y `BASE` por los datos locales de Compose. El valor predeterminado de `DATABASE_SSL` es `true`; usa `false` para esa base sin TLS.
 
-[Detalle de permisos, sesiones, invitaciones, avisos, archivos y verificación](docs/correcciones-20261026.md). Esta guía actualiza el alcance de las referencias históricas siguientes.
+Inicia la base local y espera a que `docker compose ps db` la muestre saludable.
 
-## Estado de entrega
+```powershell
+docker compose up -d db
+docker compose ps db
+```
 
-La línea publicada incorpora los módulos anteriores hasta la rutina compartida: [PR #9](https://github.com/waltZk8/AgeCare-Backend/pull/9). Las comprobaciones registradas incluyen pruebas automatizadas y recorridos locales entre cuentas ficticias; no certifican validación clínica, concurrencia real en PostgreSQL ni una APK.
+Con la base local confirmada, aplica las migraciones e inicia la API.
 
-Pulsera/Spike y la contenerización completa de API/base están propuestos en el [PR #10, en borrador](https://github.com/waltZk8/AgeCare-Backend/pull/10); no forman parte de esta entrega publicada. La base puede iniciarse localmente con el `docker-compose.yml` existente; eso no equivale a tener todo el proyecto validado en Docker.
+```powershell
+& .\.venv\Scripts\python.exe -m alembic upgrade head
+& .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
 
-El piloto utiliza información ficticia. Siguen pendientes medicación conectada, recuperación de contraseña y validación física Android/iOS. La corrección del 26/10 incorpora bandeja/push voluntario y sesiones revocables. Ver el [estado detallado](docs/estado-y-evidencia.md).
+La API local escucha en `http://127.0.0.1:8000`. Usa `http://127.0.0.1:8000/docs` para desarrollo. El código oculta `/docs` en producción. La [guía local](docs/desarrollo-local.md) explica la precedencia de configuración y los modos de prueba.
 
-Frontend asociado: [AgeCare-Frontend](https://github.com/waltZk8/AgeCare-Frontend).
+En un entorno de pruebas, configura `DATABASE_URL` y `JWT_SECRET` de prueba y desactiva integraciones externas antes de ejecutar:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -r requirements-test.txt pytest
+& .\.venv\Scripts\python.exe -m pytest -q tests
+```
+
+## Despliegue y estado
+
+El [Blueprint de Render](render.yaml) instala dependencias, aplica las migraciones durante el arranque, inicia Uvicorn y comprueba `/ready`. La API usa PostgreSQL. La [guía de despliegue](docs/despliegue-render.md) lista la configuración. El despliegue de la Fase 2 del servidor consta en el registro del proyecto.
+
+Los pedidos de ayuda no constituyen un servicio de emergencias.
+
+[Documentación del backend](docs/README.md) · [Repositorio de la app móvil](https://github.com/waltZk8/AgeCare-Frontend)
