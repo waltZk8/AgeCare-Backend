@@ -1,60 +1,21 @@
-# Perfiles, círculo, chat y confirmación de correo
+# Cuenta, invitaciones y correo
 
-**Estado:** incorporado en la línea publicada (Backend #5 y ajuste #6). Contrato vigente; las pruebas numeradas más abajo corresponden al incremento en que se registraron. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+La app usa códigos pegados en las pantallas de confirmación, invitación y recuperación. En confirmación e invitación acepta 12 dígitos con espacios o guiones y códigos largos pegados completos. El correo agrupa los códigos de 12 dígitos para facilitar su lectura.
 
-## Alcance
+| Flujo | Validación y plazos |
+| --- | --- |
+| Confirmar correo | Con `X-AgeCare-Client: mobile`, el código tiene 12 dígitos, vence en 15 minutos y se verifica en la cuenta iniciada. La ruta compatible acepta un token de 32 bytes aleatorios codificado en formato apto para URL y con vigencia de 24 horas. El servidor guarda el hash SHA-256. Repetir una confirmación ya aplicada puede devolver `already_verified` sin abrir ni renovar una sesión. [Código](../../app/features/email_confirmation.py) |
+| Invitación | Se vincula al correo y al perfil invitado. Dura siete días y se usa una vez. Se guarda el hash del código, y generar otra invitación para el mismo correo y círculo vence la pendiente anterior. La creación devuelve el código en `token`. [Código](../../app/features/circle_router.py) |
+| Recuperación | Se solicita con el correo y el código completo se pega en la app. Caduca en 15 minutos, se guarda mediante hashes HMAC y se puede consumir una sola vez. [Código](../../app/features/auth/password_recovery.py) |
 
-Registro con perfil declarado Familia, Cuidador, Médico o Adulto mayor. Elegir un perfil no concede acceso a una persona: cada recurso valida su membresía. Familia inicia un círculo al crear la ficha; el responsable genera un código ligado al correo y rol del destinatario y lo comparte por separado. Aceptar la invitación exige correo confirmado, destinatario coincidente, token vigente y no utilizado. Un perfil Médico declarado no acredita una habilitación profesional.
+Desde Mi cuenta, una persona autenticada puede solicitar el reenvío. La emisión se serializa por cuenta y deja al menos un minuto entre solicitudes que emiten código. Un reenvío válido reemplaza el código previo. `POST /api/v1/auth/confirmation-email` también limita a tres solicitudes por IP por minuto. Si hay un código reciente, devuelve `cooldown`. Si la cuenta ya está confirmada, devuelve `verified`.
 
-Chat textual compartido por círculo, guardado en PostgreSQL. Autor y rol se obtienen de la sesión/membresía, nunca del cliente. Lectura paginada de 30 mensajes (máximo configurable 100); el frontend consulta novedades cada cinco segundos mientras la sección está abierta. Audio, adjuntos del chat, moderación, revocación de integrantes y notificaciones push siguen pendientes. El marketplace está publicado como un módulo separado.
+## Configuración y diagnóstico
 
-## Correo
+El correo transaccional usa la API HTTPS de Brevo. En el servidor configura `EMAIL_ENABLED`, `BREVO_API_KEY` y `EMAIL_FROM`. El remitente debe estar habilitado en Brevo.
 
-Se integra Brevo por su API HTTPS, para enviar desde el backend sin exponer credenciales al cliente. El proveedor/remitente se configura del lado del servidor. Las pruebas automatizadas sustituyen el envío; la recepción y confirmación reales fueron comprobadas por el usuario en el piloto.
+1. Busca `confirmation_email_configuration_ready` o `confirmation_email_not_configured` en los logs. El arranque usa `source=startup`. La emisión de una confirmación pendiente vuelve a comprobarlo con `source=request`. `missing` enumera solo los nombres de las variables que faltan o no están habilitadas. Una clave formada solo por espacios se considera ausente.
+2. Si falta configuración, `confirmation_status` devuelve `not_configured` sin revelar detalles. Si está lista, un rechazo del proveedor aparece como `confirmation_delivery_rejected` con el estado HTTP, y un fallo de conexión como `confirmation_delivery_transport_error`. El cliente recibe `failed` y la cuenta sigue creada.
+3. `sent` confirma que Brevo aceptó la solicitud. Comprueba la recepción del código y su aceptación en la app con una cuenta de prueba. Para invitación se registran `invitation_delivery_rejected` o `invitation_delivery_transport_error`. Para recuperación, el fallo de entrega se registra como `password_recovery_delivery_unavailable`.
 
-Plantilla: saludo personalizado, logo AgeCare servido desde el origen público, colores azul/lavanda/amarillo, enlace Confirmar mi correo y versión de texto. El cliente de correo puede bloquear imágenes externas; el nombre AgeCare también está escrito en texto.
-
-Los tokens son aleatorios de 256 bits, guardados solo como SHA-256 y válidos 24 horas. El enlace usa un fragmento: `/conectado#confirmar=...`. No se registra el token ni se devuelve el enlace desde el endpoint público. El frontend retira el fragmento y confirma mediante POST al pulsar el botón. Se controla un único uso y reenvío con un minuto de espera. Bloqueos en orden usuario → token evitan la inversión entre confirmar y reenviar.
-
-La respuesta `confirmation_status=sent` significa aceptación por el proveedor, no prueba de entrega en bandeja. Si el proveedor falla, la cuenta permanece creada y el cliente muestra el fallo. Sin servicio configurado se devuelve `not_configured`; no se afirma que se envió correo. El correo confirmado habilita aceptar/crear invitaciones, pero no acredita identidad profesional. El piloto mantiene login y fichas propias disponibles aunque el correo esté pendiente.
-
-## Variables en Render, exclusivamente privadas
-
-| Variable | Valor |
-|---|---|
-| EMAIL_ENABLED | `true` después de habilitar remitente/API |
-| BREVO_API_KEY | Clave API de Brevo; nunca clave SMTP ni valor en frontend/GitHub |
-| EMAIL_FROM | Dirección de remitente verificada y habilitada en Brevo |
-| APP_PUBLIC_URL | Origen HTTPS de la interfaz, sin `/conectado` ni otra ruta |
-
-Mantener las variables de Neon, JWT y NVIDIA existentes. No poner claves en código ni compartirlas en el chat.
-
-## Configuración y revisión
-
-El módulo ya forma parte de main. Para cambios posteriores, publicar primero el backend y comprobar su despliegue antes de una interfaz dependiente.
-
-1. Comprobar remitente y API de Brevo habilitados; revisar variables privadas y origen público HTTPS de la web.
-2. En Más → Mi cuenta, solicitar confirmación y comprobar recepción, enlace, estado confirmado y reenvío. La protección de un Preview es independiente de la cuenta AgeCare.
-3. Generar una invitación para otra cuenta ficticia, compartir el código, aceptarlo con el destinatario confirmado e intercambiar mensajes. Una cuenta ajena no debe leer el círculo.
-
-La confirmación por correo funciona mediante enlace; la invitación al círculo utiliza un código compartido por el responsable. No existe envío automático del correo de invitación. Los controles y la rutina actuales se describen en sus módulos; la APK sigue pendiente.
-
-## Pruebas locales
-
-Instalar `requirements-test.txt`; ejecutar `python -m unittest discover -s tests` con DATABASE_URL y JWT_SECRET ficticios, no con secretos de producción. La base de pruebas es SQLite efímera con claves foráneas; tipos ARRAY/JSONB se sustituyen únicamente en el proceso de tests. No valida por sí sola la concurrencia ni la migración ejecutada en PostgreSQL; se generó además el SQL PostgreSQL de Alembic sin conectar a Neon.
-
-La prueba de navegador local utiliza esta API y una base efímera reales, con envío de correo sustituido por un sumidero local. No demuestra entrega real por Brevo.
-
-## Límites relevantes
-
-Los límites por IP siguen en memoria por proceso. No hay cola durable de correo ni monitor de rebotes; ante fallo se usa reenvío explícito. Tokens de sesión sin revocación/rotación persistente, recuperación de contraseña, textos legales y validación profesional siguen pendientes. Las invitaciones requieren compartir el código con el destinatario; este incremento envía solo la confirmación de registro/reenvío. Usar información ficticia durante la revisión.
-
-Fuentes: https://render.com/docs/free ; https://developers.brevo.com/reference/send-transac-email ; https://help.brevo.com/hc/en-us/articles/208589409-About-Brevo-s-pricing-plans
-
-## Diagnóstico de configuración en Render
-
-El servidor registra al arrancar `confirmation_email_configuration_ready source=startup` si tiene la configuración mínima, o `confirmation_email_not_configured source=startup missing=...` con los nombres ausentes. El mismo diagnóstico se repite al solicitar un correo pendiente (`source=request`). No registra claves, direcciones, enlaces ni valores de las variables. Una clave formada solo por espacios se considera ausente.
-
-Después de desplegar, buscar `confirmation_email_` en los logs de Render. Si aparece `missing=EMAIL_ENABLED`, comprobar el valor `true` en el servicio desplegado; `missing=BREVO_API_KEY` o `missing=EMAIL_FROM` identifica el campo vacío en ese proceso. Si aparece `configuration_ready`, la siguiente etapa es revisar si el proveedor acepta el envío (`confirmation_delivery_rejected status=...` o `confirmation_delivery_transport_error`). El estado `ready` de esta configuración no demuestra entrega en la bandeja del destinatario. La respuesta pública de la API sigue siendo `not_configured` sin detalles internos.
-
-Pruebas de este ajuste: 42/42 Python aprobadas, incluyendo lectura de los nombres de variables usados en Render, diagnóstico individual sin exposición de valores y ausencia de escritura/envío cuando falta configuración. No se consultaron variables privadas de Render ni se envió correo real desde las pruebas.
+El diagnóstico de confirmación registra nombres o estados, sin valores de configuración, códigos ni direcciones. Las [pruebas de configuración](../../tests/test_email_configuration.py) y las [pruebas del proveedor](../../tests/test_email_provider_http.py) sustituyen el correo.

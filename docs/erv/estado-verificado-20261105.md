@@ -1,27 +1,25 @@
+> Registro histórico editado. Se omitieron pasajes que ya no aplican. Las evidencias conservadas mantienen su fecha y alcance.
+
 # AgeCare: evidencia y estado al 05/11/2026
 
 ## Artefactos y entorno
 
 | Artefacto | Evidencia | Alcance |
 |---|---|---|
-| Web conectada | 73 pruebas Node aprobadas el 05/11 | Cliente, acceso, contratos, fechas y aislamiento de contexto |
 | Backend de esta entrega | 100 pruebas aprobadas el 05/11 | Regresión automatizada aislada, no auditoría de seguridad completa |
-| Flujo web–API–PostgreSQL | Revisión manual del 05/11 | Familia crea plan, Cuidador registra omisión, Adulto mayor consulta sin editar y otro círculo obtiene listas vacías |
-| Adaptación web | 375×812 y 1024×768 | Sin desbordamiento horizontal en los recorridos revisados, no certificación completa de accesibilidad |
 | Android local | Informe UX del 04/11: 65 pruebas Flutter | APK debug preparada. No equivale a instalación física ni a publicación de Android |
 | Presentación | https://www.canva.com/design/DAHZ6M511Og/SQFB5TdbNUSb04G1OiV31Q/edit | Capturas auténticas de repositorios y estados separados de las proyecciones |
 
-## Funciones trasladadas a web
+## Funciones y límites de la API en ese corte
 
 Medicación conectada: planes con horarios y días, edición y suspensión por Familia/Médico según permiso del servidor. Cuidador registra administración u omisión con motivo. El historial no se sobrescribe. La API impide confirmar tomas futuras y controla versiones e idempotencia.
 
 Lecturas del prototipo: consulta por círculo y origen visible. El simulador solo admite muestras marcadas como simuladas y depende de habilitación explícita del servidor. La entrega no habilita por defecto el simulador en producción, no conecta Spike y no calcula semáforos ni diagnósticos.
 
-La galería usa los permisos del servidor para Familia/Cuidador. Al archivar una ficha, la web invalida y limpia el contexto antes de esperar la nueva lista. El módulo nuevo descarta respuestas de otra cuenta, ficha o generación de pantalla. Paleta de acciones índigo coherente con Android.
+La galería usa los permisos del servidor para Familia/Cuidador.
 
 ## Límites que deben conservarse en la presentación
 
-- Los recordatorios nativos Android no son equivalentes a alarmas web con el navegador cerrado. La web conserva su sistema de avisos y no promete alarmas críticas.
 - El horizonte de medicación del piloto es de 14 días. La operación prolongada exige ejecutar y supervisar el job idempotente de generación. Esta entrega no contrata un cron de pago.
 - Recuperación de contraseña, evaluación clínica, dispositivos físicos, iOS, calidad del asistente y carga/p95 no quedan acreditados por estas pruebas.
 - No afirmar un 100% de ausencia de defectos o de cumplimiento legal. La información de salud exige revisión de consentimiento, finalidad, permisos y retención.

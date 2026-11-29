@@ -1,6 +1,8 @@
+> Registro histórico editado. Se omitieron pasajes que ya no aplican. Las evidencias conservadas mantienen su fecha y alcance.
+
 # Marketplace Familia–Cuidador
 
-**Estado:** publicado mediante Backend #8 y Frontend #5; incorporación del cuidador completada en Frontend #6. La sección de despliegue describe el orden para posteriores cambios. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
+**Registro del incremento original.** El backend se publicó mediante Backend #8. Sus contratos y resultados corresponden a ese corte. [Índice](../README.md) · [Estado y evidencia](../estado-y-evidencia.md).
 
 ## Comportamiento
 
@@ -30,6 +32,4 @@ Límites piloto: 50 conversaciones iniciadas por Familia, 300 mensajes por conve
 
 54/54 tests Python: seis nuevos recorridos de publicación/retirada, roles, IDOR, reintentos, transiciones, versiones y persistencia sin membresía clínica. SQLite efímera con claves foráneas; no prueba concurrencia PostgreSQL. Migración compilada a SQL PostgreSQL offline. No hay PostgreSQL/Docker local disponible.
 
-QA de navegador local con API/base efímeras reales: Familia, Cuidador A y Cuidador B; alta, publicación, consulta/respuesta, aceptación cancelada y confirmada, retirada de perfil, aislamiento de tercera cuenta y reingreso. Correo sustituido, sin envíos externos ni IA.
-
-Publicar primero este backend; comprobar el despliegue y que OpenAPI incluya /marketplace. Después publicar frontend. En Render se conserva el Start Command que aplica `alembic upgrade head` antes de Uvicorn. Una migración fallida debe detener el despliegue; no borrar tablas ni deshacer la base a ciegas.
+El orden registrado indicaba publicar primero el backend y comprobar el despliegue y que OpenAPI incluyera `/marketplace`. En Render se conserva el Start Command que aplica `alembic upgrade head` antes de Uvicorn. Una migración fallida debe detener el despliegue; no borrar tablas ni deshacer la base a ciegas.

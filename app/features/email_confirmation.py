@@ -26,7 +26,6 @@ def log_email_configuration(settings, source="request") -> list[str]:
         "EMAIL_ENABLED": bool(settings.email_enabled),
         "BREVO_API_KEY": bool(settings.brevo_api_key.get_secret_value().strip()),
         "EMAIL_FROM": bool(settings.email_from),
-        "APP_PUBLIC_URL": str(settings.app_public_url).startswith("https://"),
     }
     missing = [name for name, ready in checks.items() if not ready]
     if missing:
@@ -42,16 +41,14 @@ def is_mobile(request: Request) -> bool:
     return request.headers.get('X-AgeCare-Client') == 'mobile'
 
 
-def confirmation_email(name: str, token: str, origin: str) -> tuple[str, str]:
+def confirmation_email(name: str, token: str) -> tuple[str, str]:
     safe_name, safe_token = html.escape(name), html.escape(token)
     if token.isdecimal() and len(token) == 12:
         display = ' '.join(token[index:index + 4] for index in range(0, 12, 4))
         content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><h1 style="font-size:26px;color:#3545b4">AgeCare</h1><p>Hola, {safe_name}. Confirma tu correo desde la aplicación móvil.</p><p>Entra a Mi cuenta y copia este código:</p><p style="background:#ece7fa;padding:16px;border-radius:12px;font-size:24px;font-family:monospace;letter-spacing:2px">{display}</p><p>Vence en 15 minutos y se usa una sola vez. No compartas el código. Si no creaste esta cuenta, ignora este mensaje.</p></td></tr></table></td></tr></table></body></html>'''
         return content, f'Hola, {name}. Confirma tu correo en AgeCare, Mi cuenta. Código: {display}. Vence en 15 minutos y se usa una sola vez. No lo compartas.'
-    legacy_url = origin.rstrip('/') + '/conectado/#confirmar=' + token
-    safe_url = html.escape(legacy_url, quote=True)
-    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><h1 style="font-size:26px;color:#3545b4">AgeCare</h1><p>Hola, {safe_name}. Gracias por crear tu cuenta.</p><p>Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo:</p><p style="background:#ece7fa;padding:16px;border-radius:12px;overflow-wrap:anywhere;font-family:monospace">{safe_token}</p><p>Si todavía usas la versión web, <a href="{safe_url}">confirma tu correo aquí</a>.</p><p>El código vence en 24 horas y se usa una sola vez. Si no creaste esta cuenta, ignora este mensaje.</p></td></tr></table></td></tr></table></body></html>'''
-    return content, f"Hola, {name}. Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo: {token}\nSi todavía usas la versión web, confirma aquí: {legacy_url}\nVence en 24 horas. Si no creaste la cuenta, ignora este mensaje."
+    content = f'''<!doctype html><html lang="es"><head><meta charset="utf-8"></head><body style="margin:0;background:#f5f3ed;color:#28324c;font-family:Arial,sans-serif"><table role="presentation" style="width:100%;padding:24px"><tr><td><table role="presentation" style="width:100%;max-width:560px;margin:auto;background:#fffdf8;border:1px solid #d5d9e3;border-radius:20px"><tr><td style="padding:32px"><h1 style="font-size:26px;color:#3545b4">AgeCare</h1><p>Hola, {safe_name}. Gracias por crear tu cuenta.</p><p>Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo:</p><p style="background:#ece7fa;padding:16px;border-radius:12px;overflow-wrap:anywhere;font-family:monospace">{safe_token}</p><p>El código vence en 24 horas y se usa una sola vez. Si no creaste esta cuenta, ignora este mensaje.</p></td></tr></table></td></tr></table></body></html>'''
+    return content, f"Hola, {name}. Abre AgeCare en tu teléfono, entra a Mi cuenta y pega este código en Confirmar correo: {token}\nVence en 24 horas. Si no creaste la cuenta, ignora este mensaje."
 
 async def post_transactional_email(settings, message):
     async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
@@ -60,9 +57,9 @@ async def post_transactional_email(settings, message):
         }, json={"sender": {"name": "AgeCare", "email": str(settings.email_from)}, **message})
 
 
-async def send_confirmation_message(user: User, url: str) -> bool:
+async def send_confirmation_message(user: User, token: str) -> bool:
     settings = get_settings()
-    content, plain = confirmation_email(user.full_name, url, str(settings.app_public_url))
+    content, plain = confirmation_email(user.full_name, token)
     try:
         response = await post_transactional_email(settings, {
             "to": [{"email": user.email, "name": user.full_name}],
@@ -135,17 +132,17 @@ async def verify(payload: ConfirmationRequest, db: AsyncSession = Depends(get_db
     criteria=(EmailConfirmation.token_hash == token_digest(payload.token), EmailConfirmation.expires_at > now)
     record = await db.scalar(select(EmailConfirmation).where(*criteria))
     if record is None:
-        raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido o ya venció. Inicia sesión y solicita otro correo.")
+        raise AppError(400, "INVALID_CONFIRMATION", "El código no es válido o ya venció. Inicia sesión y solicita otro correo.")
     # Orden de bloqueo consistente con el reenvío: usuario, luego token.
     user = await db.scalar(select(User).where(User.id == record.user_id).with_for_update())
     if user is None:
-        raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido.")
+        raise AppError(400, "INVALID_CONFIRMATION", "El código no es válido.")
     record = await db.scalar(select(EmailConfirmation).where(*criteria).with_for_update().execution_options(populate_existing=True))
     if record is None:
-        raise AppError(400, "INVALID_CONFIRMATION", "El enlace no es válido o ya fue utilizado.")
+        raise AppError(400, "INVALID_CONFIRMATION", "El código no es válido o ya fue utilizado.")
     if record.used_at is not None:
         if not user.email_verified:
-            raise AppError(400, "INVALID_CONFIRMATION", "El enlace ya fue utilizado. Inicia sesión y revisa el estado de tu correo.")
+            raise AppError(400, "INVALID_CONFIRMATION", "El código ya fue utilizado. Inicia sesión y revisa el estado de tu correo.")
         # Repetir la confirmación no autentica, no renueva sesiones ni cambia cuentas.
         return {"email_verified": True, "user_id": user.id, "already_verified": True}
     user.email_verified = True

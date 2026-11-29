@@ -1,8 +1,10 @@
+> Registro histórico editado. Se omitieron pasajes que ya no aplican. Las evidencias conservadas mantienen su fecha y alcance.
+
 > **Documento histórico.** Configuración y validación del primer incremento conectado. Para la guía actual, consultar [despliegue Render](../despliegue-render.md).
 
 # AgeCare: primer backend conectado
 
-Este incremento prepara el servidor. No conecta automáticamente el MVP estático de Vercel y no convierte sus registros locales en registros compartidos.
+Este incremento prepara el servidor.
 
 ## Render: creación manual
 
@@ -28,7 +30,7 @@ El archivo render.yaml describe la misma configuración para una futura creació
 | JWT_SECRET | Usar Generate de Render; valor aleatorio de al menos 32 caracteres |
 | ENVIRONMENT | development |
 | DEBUG | false |
-| CORS_ORIGINS | `["https://agecarevercelmvp.vercel.app","https://localhost"]` |
+| CORS_ORIGINS | Origen local registrado: `https://localhost`. |
 | AI_ENABLED | false |
 
 No subir estas variables a GitHub ni mostrarlas en capturas. La API y Alembic adaptan las URLs PostgreSQL de Neon a asyncpg y verifican el certificado TLS. Las migraciones iniciales crean users, patients y patient_members. No hay migraciones destructivas nuevas en este incremento.

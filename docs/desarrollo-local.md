@@ -1,38 +1,60 @@
 # Desarrollo local del backend
 
-## Requisitos
+Necesitas Python 3.12, PowerShell y PostgreSQL. El [Docker Compose](../docker-compose.yml) inicia PostgreSQL 16 con el servicio `db`. La API se inicia por separado.
 
-Python 3.12 y PostgreSQL. El archivo [docker-compose.yml](../docker-compose.yml) permite iniciar una base PostgreSQL 16 local si Docker ya está disponible; no contiene un servicio API.
+## 1. Preparar Python y la configuración
 
-Desde la raíz del repositorio, crear un entorno e instalar dependencias:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-```
-
-Completar `.env` con una base exclusivamente local y un `JWT_SECRET` propio de al menos 32 caracteres. Para generar un valor: `python -c "import secrets; print(secrets.token_hex(32))"`. No registrar ese valor en Git ni en capturas. Para PostgreSQL local sin TLS, establecer `DATABASE_SSL=false`; Neon utiliza TLS.
-
-Aplicar migraciones e iniciar:
+Desde la raíz del backend, con el iniciador de Python para Windows disponible:
 
 ```powershell
-python -m alembic upgrade head
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+py -3.12 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
+& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-API: `http://127.0.0.1:8000`; documentación interactiva: `/docs` en entorno de desarrollo. `/health` verifica el proceso; `/ready` consulta la base.
+Edita el `.env` local. [Settings](../app/core/config.py) lo lee desde el directorio de trabajo, así que ejecuta la API y Alembic desde la raíz del backend.
 
-La confirmación de correo y la IA están deshabilitadas sin configuración del proveedor. Mantenerlas deshabilitadas para pruebas aisladas; no utilizar credenciales de producción ni omitir la verificación en el código publicado.
+- Sustituye la `DATABASE_URL` de la plantilla. Para la base de Compose, toma `POSTGRES_USER`, `POSTGRES_PASSWORD` y `POSTGRES_DB` del servicio `db`. Su puerto publicado es 5432. Si usas otra instancia local, ajusta los datos de conexión.
+- Usa `DATABASE_SSL=false` para el contenedor local sin TLS. El valor predeterminado del código es `true`.
+- Guarda el valor generado en `JWT_SECRET`. El servidor exige al menos 32 caracteres. Mantén ese valor fuera de Git, capturas y mensajes.
+- Usa `ENVIRONMENT=development` para la receta local. Las variables de entorno del proceso prevalecen sobre `.env`. Si tu terminal tiene configuración de otro entorno, abre una nueva sesión sin esos valores antes de arrancar o migrar.
 
-## Pruebas automáticas
+```dotenv
+DATABASE_URL=postgresql+asyncpg://USUARIO:CLAVE@127.0.0.1:5432/BASE
+DATABASE_SSL=false
+ENVIRONMENT=development
+```
+
+Reemplaza `USUARIO`, `CLAVE` y `BASE` con los datos de `db`, y completa `JWT_SECRET` con el valor generado.
+
+## 2. Iniciar la base y la API
+
+Con Docker en ejecución:
 
 ```powershell
-python -m pip install -r requirements-test.txt
-python -m unittest discover -s tests -v
+docker compose up -d db
+docker compose ps db
 ```
 
-Antes de ejecutar, usar `DATABASE_URL` ficticia con formato PostgreSQL y `JWT_SECRET` de prueba; `EMAIL_ENABLED=false` y `AI_ENABLED=false`. Los tests sustituyen las conexiones correspondientes con SQLite y respuestas controladas. La URL ficticia permite cargar Settings, no equivale a disponer de una base PostgreSQL funcionando.
+Cuando `db` esté saludable, confirma que `DATABASE_URL` apunta a la base local y ejecuta:
 
-Para revisar DDL sin aplicarlo: `python -m alembic upgrade head --sql`. Ese comando no prueba una migración ejecutada. Para despliegue y proveedores: [Render](despliegue-render.md).
+```powershell
+& .\.venv\Scripts\python.exe -m alembic upgrade head
+& .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+La API escucha en `http://127.0.0.1:8000`. `/health` comprueba el proceso y `/ready` consulta PostgreSQL. Usa `http://127.0.0.1:8000/docs` para desarrollo. Por código, `/docs` y `/redoc` están habilitados fuera de producción, incluido staging.
+
+El correo requiere configuración de Brevo. Con el envío desactivado, puedes usar datos ficticios ya confirmados mediante el [arnés de QA](../scripts/local_qa/run_local_qa.ps1).
+
+## Pruebas
+
+Usa un entorno aislado con `DATABASE_URL` y `JWT_SECRET` de prueba. Deja desactivados `EMAIL_ENABLED`, `AI_ENABLED`, `PUSH_ENABLED`, `SPIKE_ENABLED`, `NEWS_INGEST_ENABLED` y `CONSOLE_INTEGRATION_ENABLED`, y deja vacía `FCM_SERVICE_ACCOUNT_JSON`. Según el módulo, las pruebas usan SQLite, datos ficticios o transportes sustituidos. El escenario de Spike que requiere PostgreSQL 16 se habilita mediante `SPIKE_TEST_POSTGRES_DSN` con una base desechable y migrada.
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -r requirements-test.txt pytest
+& .\.venv\Scripts\python.exe -m pytest -q tests
+```
+
+Para revisar el SQL sin aplicarlo, usa `python -m alembic upgrade head --sql` desde el entorno virtual. [Despliegue y proveedores](despliegue-render.md)

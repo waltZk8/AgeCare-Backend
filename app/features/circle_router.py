@@ -21,7 +21,6 @@ from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.patient import Patient
 from app.core.capabilities import require_capability, capabilities
-from app.core.config import get_settings
 from app.features.invitation_delivery import send_invitation
 from app.features.push import notify_members, notify_user
 
@@ -108,14 +107,13 @@ async def invite(patient_id: UUID, payload: InvitationRequest, background_tasks:
     db.add(invitation)
     await db.commit()
     patient = await db.get(Patient, patient_id)
-    url = str(get_settings().app_public_url).rstrip('/') + '/conectado/#invitacion=' + token
-    delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, token, url)
+    delivery = await send_invitation(str(payload.email), patient.full_name, payload.role.value, token)
     invitation.delivery_status=delivery
     invitation.last_sent_at=datetime.now(timezone.utc)
     await db.commit()
     if existing_user:
         background_tasks.add_task(notify_user,existing_user.id)
-    return {"token":token,"expires_at":expiry,"role":payload.role.value,'invitation_url':url,'delivery_status':delivery}
+    return {"token":token,"expires_at":expiry,"role":payload.role.value,'delivery_status':delivery}
 
 @router.get('/patients/{patient_id}/invitations')
 async def invitation_list(patient_id:UUID,page:int=Query(1,ge=1),db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):

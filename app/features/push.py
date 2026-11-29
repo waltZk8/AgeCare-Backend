@@ -68,10 +68,18 @@ class Subscription(BaseModel):
         return value
 
 
+def _web_can_send(settings):
+    return (
+        settings.push_enabled
+        and bool(settings.push_private_key.get_secret_value())
+        and bool(settings.push_subject.strip())
+    )
+
+
 @router.get('/config')
 async def config(response:Response,user=Depends(get_current_user)):
     settings=get_settings();response.headers['Cache-Control']='private, no-store'
-    return {'enabled':settings.push_enabled and bool(settings.push_public_key) and bool(settings.push_private_key.get_secret_value()),'public_key':settings.push_public_key,'mobile_enabled':get_sender() is not None}
+    return {'enabled':_web_can_send(settings) and bool(settings.push_public_key),'public_key':settings.push_public_key,'mobile_enabled':get_sender() is not None}
 
 
 class DeviceRegistration(BaseModel):
@@ -140,7 +148,7 @@ async def unregister_device(request: Request, db=Depends(get_db), user=Depends(g
 @router.post('/subscriptions',dependencies=[Depends(simple_rate_limit(max_requests=5,window_seconds=60))])
 async def subscribe(payload:Subscription,request:Request,db=Depends(get_db),user=Depends(get_current_user)):
     settings=get_settings()
-    if not settings.push_enabled or not settings.push_private_key.get_secret_value():
+    if not _web_can_send(settings):
         raise AppError(503,'PUSH_NOT_CONFIGURED','Los avisos del dispositivo todavía no están habilitados.')
     try:
         claims=decode_payload(request.headers.get('authorization','').removeprefix('Bearer '),TokenType.ACCESS)
@@ -189,7 +197,7 @@ def deliver(row):
 
 
 async def _notify_web(user_id):
-    if not get_settings().push_enabled:
+    if not _web_can_send(get_settings()):
         return
     try:
         async with AsyncSessionLocal() as db:
@@ -222,7 +230,7 @@ async def notify_user(user_id, category="update"):
 
 
 async def notify_members(patient_id,exclude_user_id,capability, category="update"):
-    if not get_settings().push_enabled and get_sender() is None:
+    if not _web_can_send(get_settings()) and get_sender() is None:
         return
     try:
         async with AsyncSessionLocal() as db:

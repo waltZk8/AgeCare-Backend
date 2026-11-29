@@ -10,7 +10,7 @@ from app.features.email_confirmation import issue_confirmation, log_email_config
 class EmailConfigurationTests(unittest.IsolatedAsyncioTestCase):
     def settings(self, **overrides):
         values = dict(email_enabled=True, brevo_api_key=SecretStr('private-fixture-key'),
-                      email_from='private-sender@example.com', app_public_url='https://agecare.example.com')
+                      email_from='private-sender@example.com')
         values.update(overrides)
         return SimpleNamespace(**values)
 
@@ -19,7 +19,7 @@ class EmailConfigurationTests(unittest.IsolatedAsyncioTestCase):
             'DATABASE_URL': 'postgresql+asyncpg://fixture:fixture@localhost/fixture',
             'JWT_SECRET': 'synthetic-fixture-secret-not-for-live-use',
             'EMAIL_ENABLED': 'true', 'BREVO_API_KEY': 'private-fixture-key',
-            'EMAIL_FROM': 'private-sender@example.com', 'APP_PUBLIC_URL': 'https://agecare.example.com',
+            'EMAIL_FROM': 'private-sender@example.com',
         }
         with patch.dict(os.environ, environment, clear=True):
             settings = Settings(_env_file=None)
@@ -30,19 +30,28 @@ class EmailConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private-fixture-key', ' '.join(logs.output))
         self.assertNotIn('private-sender@example.com', ' '.join(logs.output))
 
+    def test_old_public_url_environment_setting_is_ignored(self):
+        with patch.dict(os.environ, {'APP_PUBLIC_URL': 'unused-from-an-older-deployment'}, clear=True):
+            settings = Settings(
+                _env_file=None,
+                database_url='postgresql+asyncpg://fixture:fixture@localhost/fixture',
+                jwt_secret='synthetic-fixture-secret-not-for-live-use',
+            )
+        self.assertNotIn('app_public_url', settings.model_dump())
+        self.assertEqual(settings.push_subject, '')
+
     def test_each_missing_setting_is_identified_without_values(self):
         for name, override in [
             ('EMAIL_ENABLED', {'email_enabled': False}),
             ('BREVO_API_KEY', {'brevo_api_key': SecretStr('')}),
             ('BREVO_API_KEY', {'brevo_api_key': SecretStr('  ')}),
             ('EMAIL_FROM', {'email_from': None}),
-            ('APP_PUBLIC_URL', {'app_public_url': 'http://private-fixture.example.com'}),
         ]:
             with self.subTest(name=name), self.assertLogs('agecare.email', level='WARNING') as logs:
                 self.assertEqual(log_email_configuration(self.settings(**override)), [name])
             output = ' '.join(logs.output)
             self.assertIn('missing=' + name, output)
-            for private in ['private-fixture-key', 'private-sender@example.com', 'private-fixture.example.com']:
+            for private in ['private-fixture-key', 'private-sender@example.com']:
                 self.assertNotIn(private, output)
 
     async def test_unconfigured_request_does_not_write_or_contact_provider(self):
