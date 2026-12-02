@@ -76,6 +76,26 @@ class DoseAlertTests(unittest.IsolatedAsyncioTestCase):
             patient=await db.get(Patient,self.patient.id);patient.archived_at=self.now
             await db.commit()
         self.assertEqual(await self.scan(),0)
+    async def test_doses_older_than_max_age_never_alert_or_push(self):
+        # Un servidor que estuvo apagado no debe alertar por dosis de hace días.
+        async with self.sessions() as db:
+            first=(await db.scalars(select(ScheduledDose).order_by(ScheduledDose.scheduled_at))).first().id
+        late = self.now + timedelta(hours=24, minutes=1)
+        created=await self.scan(late)
+        alerted={a.dose_id for a in await self.alerts()}
+        self.assertNotIn(first,alerted)
+        self.assertEqual(len(alerted),created)
+    async def test_old_dose_alerts_only_inside_window(self):
+        async with self.sessions() as db:
+            first=(await db.scalars(select(ScheduledDose).order_by(ScheduledDose.scheduled_at))).first().id
+        self.assertEqual(await self.scan(self.now+timedelta(hours=23)),1)
+        self.assertEqual({a.dose_id for a in await self.alerts()},{first})
+    async def test_max_age_is_configurable(self):
+        async with self.sessions() as db:
+            first=(await db.scalars(select(ScheduledDose).order_by(ScheduledDose.scheduled_at))).first().id
+        self.settings.dose_alert_max_age_hours=48
+        await self.scan(self.now+timedelta(hours=30))
+        self.assertIn(first,{a.dose_id for a in await self.alerts()})
     async def test_timezone_and_configured_tolerance(self):
         self.settings.dose_alert_tolerance_minutes=61
         self.assertEqual(await self.scan(),0)
