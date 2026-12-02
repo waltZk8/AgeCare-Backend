@@ -83,5 +83,5 @@ class ProviderEvent(Base):
 VitalReading.provider = mapped_column(String(24), nullable=True)
 VitalReading.meta = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
 VitalReading.__table__.append_constraint(
-    CheckConstraint("source IN ('simulator','wearable')", name="ck_vital_source")
+    CheckConstraint("source IN ('simulator','wearable','manual')", name="ck_vital_source")
 )

@@ -190,9 +190,15 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(renewed.json()['refresh_token'],original)
         headers={'Authorization':'Bearer '+renewed.json()['access_token']}
         self.assertEqual((await self.client.get('/api/v1/users/me',headers=headers)).status_code,200)
+        issued = await self.client.post('/api/v1/reminder-sync/credential', headers=headers)
+        self.assertEqual(issued.status_code, 200)
+        sync = {'Authorization': 'Bearer ' + issued.json()['token']}
+        calendar = {'circles': [{'id': str(self.patients['a'].id)}]}
+        self.assertEqual((await self.client.post('/api/v1/reminder-sync/calendar', headers=sync, json=calendar)).status_code, 200)
         reuse=await self.client.post('/api/v1/auth/refresh',json={'refresh_token':original})
         self.assertEqual(reuse.status_code,401)
         self.assertEqual((await self.client.get('/api/v1/users/me',headers=headers)).status_code,401)
+        self.assertEqual((await self.client.post('/api/v1/reminder-sync/calendar', headers=sync, json=calendar)).status_code, 401)
         async with self.sessions() as db:
             rows=list(await db.scalars(select(RefreshSession)))
             self.assertTrue(all(r.revoked_at for r in rows));self.assertTrue(all(r.token_hash!=original for r in rows))
@@ -206,8 +212,13 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         renewed=await self.client.post('/api/v1/auth/refresh',headers=origin,json=context)
         self.assertEqual(renewed.status_code,200,renewed.text)
         headers={'Authorization':'Bearer '+renewed.json()['access_token']}
+        issued = await self.client.post('/api/v1/reminder-sync/credential', headers=headers)
+        self.assertEqual(issued.status_code, 200)
         self.assertEqual((await self.client.post('/api/v1/auth/logout',headers={**origin,**headers},json=context)).status_code,204)
         self.assertEqual((await self.client.get('/api/v1/users/me',headers=headers)).status_code,401)
+        self.assertEqual((await self.client.post('/api/v1/reminder-sync/calendar',
+            headers={'Authorization': 'Bearer ' + issued.json()['token']},
+            json={'circles': [{'id': str(self.patients['a'].id)}]})).status_code, 401)
 
     def image(self):
         stream=io.BytesIO();Image.new('RGB',(20,20),'blue').save(stream,format='PNG')

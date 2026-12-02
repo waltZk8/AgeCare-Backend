@@ -48,6 +48,8 @@ class VitalsTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.enterContext(patch('app.core.database.AsyncSessionLocal', self.sessions))
+        self.enterContext(patch('app.jobs.dose_alerts.notify_members', new=AsyncMock()))
 
         async def database():
             async with self.sessions() as db:

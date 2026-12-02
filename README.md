@@ -5,7 +5,7 @@ API para la app móvil AgeCare. Organiza fichas y círculos de apoyo para person
 ## Disponible en la API
 
 - Registro, inicio y cierre de sesión, confirmación y recuperación por código, invitaciones y vinculación asistida por QR.
-- Fichas y miembros del círculo, resumen, chat y adjuntos, fotos, actividades, controles, medicación y registro de tomas según el rol.
+- Fichas y miembros del círculo, resumen, chat y adjuntos, fotos, actividades, bitácora clínica con controles, exámenes, indicaciones y notas, medicación y registro de tomas según el rol.
 - Bandeja de avisos, noticias, consultas entre familias y cuidadores, y asistente con contexto autorizado cuando se configura su proveedor.
 - Fase 2 del servidor incorporada a `main`. Incluye registro de dispositivos Android, envío FCM HTTP v1, pedido de ayuda, aviso de actividad realizada y consulta de próximas fechas para los recordatorios de la app. [Guía de avisos](docs/modulos/avisos.md)
 

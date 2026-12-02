@@ -1,4 +1,4 @@
-﻿from typing import Literal
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
@@ -29,6 +29,15 @@ async def current(db, feed, key):
         if row and row.status == "vigente":
             return row.payload[key]
     return []
+
+
+@router.get("/products")
+async def products(db: AsyncSession = Depends(get_db)):
+    if not configured():
+        return []
+    stmt = select(ConsoleFeedItem.payload).where(
+        ConsoleFeedItem.feed == "products", ConsoleFeedItem.status == "published")
+    return list(await db.scalars(stmt.order_by(ConsoleFeedItem.updated_at.desc(), ConsoleFeedItem.item_id)))
 
 
 @router.get("/plans")

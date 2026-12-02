@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -13,7 +14,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import AppError, not_found, unauthorized
 from app.core.rate_limit import simple_rate_limit
-from app.integrations import console_client
+from app.integrations import console_client, console_outbound, console_delivery
 from app.models.user import User
 
 router = APIRouter(prefix="/support", tags=["support"])
@@ -64,15 +65,16 @@ async def create_ticket(payload: TicketInput, background: BackgroundTasks, user:
     columns = ", ".join(params)
     values = ", ".join(":" + key for key in params)
     await db.execute(text(f"INSERT INTO support_tickets ({columns}) VALUES ({values})"), params)
-    await db.commit()
-    if console_client.configured():
-        data = dict(ticket_id=str(ticket_id), subject=payload.subject, description=payload.message,
-                    user_id=str(user.id), user_name=user.full_name, user_email=user.email,
+    data = dict(ticket_id=str(ticket_id), subject=console_outbound.ticket_subject(payload.subject),
+                    description=payload.message, user_id=str(user.id), user_name=user.full_name,
+                    user_email=console_outbound.contact_email(user),
                     user_role=user.profile_role.value, category=payload.category,
                     priority=payload.priority, context={})
-        if payload.plan is not None:
-            data["plan"] = payload.plan
-        background.add_task(console_client.console.create_ticket, data)
+    if payload.plan is not None:
+        data["plan"] = payload.plan
+    await console_delivery.stage(db, 'tickets', ticket_id, data)
+    await db.commit()
+    background.add_task(console_delivery.schedule, 'tickets', [ticket_id])
     return {"id": ticket_id}
 
 
@@ -80,18 +82,32 @@ async def create_ticket(payload: TicketInput, background: BackgroundTasks, user:
 async def user_reply(ticket_id: UUID, payload: UserReplyInput, background: BackgroundTasks,
                      user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     params = dict(ticket=ticket_id, user=user.id, reply=payload.reply_id, body=payload.body)
-    if not await db.scalar(text("SELECT 1 FROM support_tickets WHERE id=:ticket AND user_id=:user"), params):
+    query = "SELECT * FROM support_tickets WHERE id=:ticket AND user_id=:user"
+    if db.get_bind().dialect.name == 'postgresql':
+        query += ' FOR UPDATE'
+    ticket = (await db.execute(text(query), params)).mappings().one_or_none()
+    if ticket is None:
         raise not_found()
+    existing = await db.scalar(text('SELECT 1 FROM support_user_replies WHERE id=:reply AND ticket_id=:ticket AND body=:body'), params)
+    if ticket.get('console_closed_at') is not None and not existing:
+        raise AppError(409, 'TICKET_CLOSED', 'Este ticket está cerrado. Puedes abrir un ticket nuevo.')
     inserted = await db.scalar(text(
         "INSERT INTO support_user_replies (id,ticket_id,body) VALUES (:reply,:ticket,:body) "
         "ON CONFLICT (id) DO NOTHING RETURNING id"), params)
     if inserted is None and not await db.scalar(text(
         "SELECT 1 FROM support_user_replies WHERE id=:reply AND ticket_id=:ticket AND body=:body"), params):
         raise AppError(409, "REPLY_ID_CONFLICT", "La respuesta ya fue registrada con otros datos.")
+    if inserted is not None:
+        ticket = (await db.execute(text("SELECT * FROM support_tickets WHERE id=:ticket"), params)).mappings().one()
+        # La consola devuelve a «en curso» un ticket resuelto; la encuesta ya respondida se conserva.
+        if ticket.get("resolved_at") is not None and ticket.get("rating") is None:
+            await db.execute(text(
+                "UPDATE support_tickets SET resolved_at=NULL, csat_survey_id=NULL WHERE id=:ticket"), params)
+    if inserted is not None:
+        await console_delivery.stage(db, 'replies', payload.reply_id, dict(
+            reply_id=str(payload.reply_id), user_id=str(user.id), user_name=user.full_name[:120], body=payload.body))
     await db.commit()
-    if console_client.configured():
-        background.add_task(console_client.console.add_reply, ticket_id, dict(
-            reply_id=str(payload.reply_id), user_id=str(user.id), user_name=user.full_name, body=payload.body))
+    background.add_task(console_delivery.schedule, 'replies', [payload.reply_id])
     return {"id": payload.reply_id}
 
 
@@ -106,11 +122,35 @@ async def own_tickets(user: User = Depends(get_current_user), db: AsyncSession =
     items = []
     for row in rows.mappings():
         item = {field: row[field] for field in fields}
+        item['closed'] = row.get('console_closed_at') is not None
+        item['delivery_state'] = row.get('console_state')
         if row.get("ticket_number") is not None:
             item.update(ticket_number=row["ticket_number"], resolved_at=row["resolved_at"],
                         can_rate=row["csat_survey_id"] is not None)
         items.append(item)
+    await attach_replies(db, user.id, items)
     return {"items": items}
+
+
+async def attach_replies(db: AsyncSession, user_id: UUID, items: list):
+    """Agrega lo que la propia persona respondió en cada ticket."""
+    if not items:
+        return
+    try:
+        rows = await db.execute(text(
+            "SELECT r.* FROM support_user_replies r "
+            "JOIN support_tickets t ON t.id=r.ticket_id WHERE t.user_id=:user_id ORDER BY r.created_at,r.id"
+        ), {"user_id": user_id})
+    except SQLAlchemyError:  # Esquema anterior sin respuestas de usuario.
+        await db.rollback()
+        return
+    replies = {}
+    for row in rows.mappings():
+        replies.setdefault(str(row["ticket_id"]), []).append(
+            {"id": row["id"], "body": row["body"], "created_at": row["created_at"],
+             "delivery_state": row.get('console_state'), "delivery_error_code": row.get('console_error_code')})
+    for item in items:
+        item["replies"] = replies.get(str(item["id"]), [])
 
 
 @router.put("/tickets/{ticket_id}/rating")

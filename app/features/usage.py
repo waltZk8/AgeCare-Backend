@@ -15,7 +15,7 @@ from app.core.database import get_db
 from app.core.exceptions import unauthorized
 from app.core.rate_limit import simple_rate_limit
 from app.core.security import TokenType, decode_payload
-from app.integrations import console_client
+from app.integrations import console_client, console_delivery
 from app.models.user import User
 
 router = APIRouter(prefix="/usage", tags=["usage"])
@@ -61,22 +61,22 @@ async def record_event(
     statement = insert(usage_table).values(rows).on_conflict_do_nothing(
         index_elements=["user_id", "event_id"],
     )
-    if console_client.configured():
-        result = await db.execute(statement.returning(usage_table.c.event_id, usage_table.c.feature,
-                                                      usage_table.c.received_at))
-        aliases = {"home": "home_traffic_light", "caregiver_register": "checkin"}
-        metadata = {item.event_id: item for item in reversed(events)}
-        batch = []
-        for event_id, feature, stamp in result:
-            if stamp.tzinfo is None:  # SQLite QA stores the UTC server default without tzinfo.
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            batch.append(dict(event_id=str(event_id), occurred_at=stamp.isoformat(), user_id=str(user.id),
-                              app_role=user.profile_role.value, feature_key=aliases.get(feature, feature),
-                              session_id=str(sid), **metadata[event_id].model_dump(
-                                  include={"platform", "app_version"}, exclude_none=True)))
-        if batch:
-            background.add_task(console_client.console.send_events, batch)
-    else:
-        await db.execute(statement)
+    result = await db.execute(statement.returning(usage_table.c.event_id, usage_table.c.feature,
+                                                  usage_table.c.received_at))
+    aliases = {"home": "home_traffic_light", "caregiver_register": "checkin"}
+    metadata = {item.event_id: item for item in reversed(events)}
+    batch = []
+    for event_id, feature, stamp in result:
+        if stamp.tzinfo is None:  # SQLite QA stores the UTC server default without tzinfo.
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        extra = metadata[event_id].model_dump(include={"platform", "app_version"}, exclude_none=True)
+        if "app_version" in extra:
+            extra["app_version"] = extra["app_version"][:20]  # Límite de la consola.
+        batch.append(dict(event_id=str(event_id), occurred_at=stamp.isoformat(), user_id=str(user.id),
+                          app_role=user.profile_role.value, feature_key=aliases.get(feature, feature),
+                          session_id=str(sid), **extra))
+        await console_delivery.stage(db, 'events', event_id, batch[-1], user.id)
+    if batch:
+        background.add_task(console_delivery.schedule, 'events', [(item['event_id'], user.id) for item in batch])
     await db.commit()
     return Response(status_code=204)

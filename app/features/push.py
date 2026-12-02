@@ -20,14 +20,14 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError, unauthorized
 from app.core.security import decode_payload, TokenType, TokenPayloadError
 from app.core.rate_limit import simple_rate_limit
-from app.core.capabilities import capabilities
+from app.core.capabilities import MEDICATION_REMINDER_ROLES, capabilities
 from app.models.product import PushSubscription, RefreshSession
 from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.patient import Patient
 from app.models.enums import RoleType
 from app.models.mobile_notices import DeviceToken
-from app.features.fcm import active_sessions, deliver_mobile, get_sender
+from app.features.fcm import AGENDA_CHANGED, active_sessions, deliver_mobile, get_sender
 
 router=APIRouter(prefix='/notifications/push',tags=['push'])
 logger=logging.getLogger('agecare.push')
@@ -77,15 +77,25 @@ def _web_can_send(settings):
 
 
 @router.get('/config')
-async def config(response:Response,user=Depends(get_current_user)):
+async def config(response:Response, agenda_sync: bool = False, help_alerts: bool = False,
+                 db=Depends(get_db), user=Depends(get_current_user)):
     settings=get_settings();response.headers['Cache-Control']='private, no-store'
-    return {'enabled':_web_can_send(settings) and bool(settings.push_public_key),'public_key':settings.push_public_key,'mobile_enabled':get_sender() is not None}
+    result = {'enabled':_web_can_send(settings) and bool(settings.push_public_key),'public_key':settings.push_public_key,'mobile_enabled':get_sender() is not None, **({'agenda_sync': True} if agenda_sync else {})}
+    if help_alerts:
+        from app.features.help_alerts import help_receiver_filter
+        allowed = await db.scalar(select(PatientMember.id).join(Patient).where(
+            PatientMember.user_id == user.id, Patient.archived_at.is_(None), help_receiver_filter(),
+        ).limit(1))
+        result.update(help_ring=True, help_eligible=allowed is not None)
+    return result
 
 
 class DeviceRegistration(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(min_length=16, max_length=4096, pattern=r"^[A-Za-z0-9_:.\-]+$", repr=False)
     platform: Literal["android"]
+    agenda_sync: bool = False
+    help_ring: bool = False
 
 
 async def _lock_mobile_session(db, request, user_id):
@@ -125,6 +135,8 @@ async def register_device(payload: DeviceRegistration, request: Request, db=Depe
         row.user_id = user_id
         row.family_id = family
         row.platform = payload.platform
+        row.agenda_sync = payload.agenda_sync
+        row.help_ring = payload.help_ring
         row.token = payload.token
         row.updated_at = datetime.now(timezone.utc)
         try:
@@ -249,3 +261,21 @@ async def notify_members(patient_id,exclude_user_id,capability, category="update
             await _notify_web(user_id)
     except Exception:
         logger.warning('push_circle_unavailable')
+
+
+async def notify_agenda_changed(patient_id, *, medications=False):
+    if get_sender() is None:
+        return
+    try:
+        async with AsyncSessionLocal() as db:
+            members = await db.scalars(select(PatientMember).join(Patient).where(
+                Patient.archived_at.is_(None), PatientMember.patient_id == patient_id,
+                PatientMember.role.in_(MEDICATION_REMINDER_ROLES if medications else (
+                    RoleType.ELDER, RoleType.FAMILY, RoleType.CAREGIVER,
+                )),
+            ))
+            ids = [row.user_id for row in members if medications or 'routine.read' in capabilities(row)]
+            await deliver_mobile(db, ids, AGENDA_CHANGED)
+            await db.commit()
+    except Exception:
+        logger.warning('fcm_agenda_unavailable')

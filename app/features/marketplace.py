@@ -15,6 +15,10 @@ from app.models.enums import RoleType
 from app.models.user import User
 from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage
 from app.models.product import ProfessionalAsset
+from app.features.moderation_removals import is_removed, visible
+from app.integrations.console_client import configured
+from app.integrations.console_outbound import send_caregiver
+from app.models.console_feed import ConsoleFeedItem
 
 
 async def market_user(response: Response, user: User = Depends(get_current_user)):
@@ -44,6 +48,32 @@ class ListingInput(BaseModel):
     version: int = Field(ge=0)
 
 
+async def family_visible(db, caregiver_column):
+    """Condiciones para que una familia vea a una cuidadora."""
+    conditions = [visible('caregiver_profile', caregiver_column)]
+    if configured():
+        # Con la consola conectada solo se muestran los perfiles que aprobó.
+        found = await db.scalars(select(ConsoleFeedItem.item_id).where(
+            ConsoleFeedItem.feed == 'caregivers', ConsoleFeedItem.status == 'approved'))
+        approved = []
+        for value in found:
+            try:
+                approved.append(UUID(value))
+            except ValueError:
+                continue
+        conditions.append(caregiver_column.in_(approved))
+    return conditions
+
+
+async def review_status(db, row):
+    if await is_removed(db, 'caregiver_profile', row.user_id):
+        return 'removed'
+    if not configured() or not row.published:
+        return None
+    found = await db.get(ConsoleFeedItem, ('caregivers', str(row.user_id)))
+    return found.status if found else 'pending'
+
+
 def listing_dto(row, own=False):
     data = {field: getattr(row, field) for field in ('display_name', 'commune', 'introduction', 'services', 'availability', 'years_experience')}
     data['caregiver_id'] = row.user_id
@@ -57,11 +87,13 @@ async def own_profile(db: AsyncSession = Depends(get_db), user: User = Depends(m
     if user.profile_role != RoleType.CAREGIVER:
         raise forbidden()
     row = await db.get(CaregiverListing, user.id)
-    return {'profile': listing_dto(row, True) if row else None}
+    if row is None:
+        return {'profile': None}
+    return {'profile': {**listing_dto(row, True), 'review_status': await review_status(db, row)}}
 
 
 @router.put('/profile', dependencies=[Depends(simple_rate_limit(max_requests=10, window_seconds=60))])
-async def save_profile(payload: ListingInput, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
+async def save_profile(payload: ListingInput, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(market_user)):
     if user.profile_role != RoleType.CAREGIVER:
         raise forbidden()
     if payload.published:
@@ -77,7 +109,9 @@ async def save_profile(payload: ListingInput, db: AsyncSession = Depends(get_db)
         setattr(row, key, value)
     row.version += 1
     await db.commit()
-    return {'profile': listing_dto(row, True)}
+    if row.published and configured():
+        background_tasks.add_task(send_caregiver, user.id)
+    return {'profile': {**listing_dto(row, True), 'review_status': await review_status(db, row)}}
 
 
 @router.get('/caregivers')
@@ -85,15 +119,20 @@ async def catalog(q: str = Query('', max_length=80), page: int = Query(1, ge=1),
     if user.profile_role != RoleType.FAMILY:
         raise forbidden()
     query = select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER)
+    query = query.where(*await family_visible(db, CaregiverListing.user_id))
     if q.strip():
         query = query.where(or_(func.lower(CaregiverListing.commune).contains(q.strip().lower(), autoescape=True), func.lower(CaregiverListing.services).contains(q.strip().lower(), autoescape=True)))
-    rows = list(await db.scalars(query.order_by(CaregiverListing.display_name, CaregiverListing.user_id).offset((page-1)*20).limit(21)))
+    from app.features.caregiver_plan import featured_expression
+    rows = list(await db.scalars(query.order_by(featured_expression(CaregiverListing.user_id).desc(),CaregiverListing.display_name, CaregiverListing.user_id).offset((page-1)*20).limit(21)))
     ids=[row.user_id for row in rows[:20]]
     assets=await db.execute(select(ProfessionalAsset.user_id,ProfessionalAsset.kind).where(ProfessionalAsset.user_id.in_(ids),ProfessionalAsset.share_with_families.is_(True))) if ids else []
     visible=set(assets.all()) if ids else set()
     prior=list(await db.scalars(select(CareInquiry).where(CareInquiry.family_id==user.id,CareInquiry.caregiver_id.in_(ids)))) if ids else []
     conversations={r.caregiver_id:inquiry_dto(r) for r in prior}
-    return {'items': [{**listing_dto(row),'has_avatar':(row.user_id,'avatar') in visible,'has_certificate':(row.user_id,'certificate') in visible,'verification_status':'not_verified','existing_inquiry':conversations.get(row.user_id)} for row in rows[:20]], 'has_more': len(rows)>20}
+    from app.features.caregiver_reviews import review_summaries
+    summaries = await review_summaries(db, ids)
+    featured_ids=set(await db.scalars(select(CaregiverListing.user_id).where(CaregiverListing.user_id.in_(ids),featured_expression(CaregiverListing.user_id))))
+    return {'items': [{**listing_dto(row), **summaries.get(row.user_id, {'review_count': 0, 'rating_average': None}), 'featured':row.user_id in featured_ids,'has_avatar':(row.user_id,'avatar') in visible,'has_certificate':(row.user_id,'certificate') in visible,'verification_status':'not_verified','existing_inquiry':conversations.get(row.user_id)} for row in rows[:20]], 'has_more': len(rows)>20}
 
 
 class MessageInput(BaseModel):
@@ -142,7 +181,7 @@ async def start(payload: StartInput, response: Response, background_tasks:Backgr
             db.add(InquiryMessage(inquiry_id=existing.id,author_id=user.id,client_id=payload.client_id,text=payload.text))
             existing.version+=1;await db.commit();background_tasks.add_task(notify_user,existing.caregiver_id)
         return {**inquiry_dto(existing),'existing':True,'message_saved':True}
-    listing = await db.scalar(select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.user_id == payload.caregiver_id, CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER).with_for_update(of=CaregiverListing))
+    listing = await db.scalar(select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.user_id == payload.caregiver_id, CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER, *await family_visible(db, CaregiverListing.user_id)).with_for_update(of=CaregiverListing))
     if listing is None:
         raise not_found()
     count = await db.scalar(select(func.count()).select_from(CareInquiry).where(CareInquiry.family_id == user.id))
@@ -166,7 +205,7 @@ async def inbox(page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db), 
     rows = list(await db.scalars(select(CareInquiry).where(or_(CareInquiry.family_id == user.id, CareInquiry.caregiver_id == user.id)).order_by(CareInquiry.created_at.desc(), CareInquiry.id.desc()).offset((page-1)*20).limit(21)))
     ids = {row.caregiver_id if user.id == row.family_id else row.family_id for row in rows[:20]}
     names = dict((await db.execute(select(User.id, User.full_name).where(User.id.in_(ids)))).all()) if ids else {}
-    listings = dict((await db.execute(select(CaregiverListing.user_id, CaregiverListing.display_name).where(CaregiverListing.user_id.in_(ids)))).all()) if ids and user.profile_role == RoleType.FAMILY else {}
+    listings = dict((await db.execute(select(CaregiverListing.user_id, CaregiverListing.display_name).where(CaregiverListing.user_id.in_(ids), visible('caregiver_profile', CaregiverListing.user_id)))).all()) if ids and user.profile_role == RoleType.FAMILY else {}
     return {'items': [{**inquiry_dto(row), 'other_name': listings.get(row.caregiver_id) or names.get(row.caregiver_id if user.id == row.family_id else row.family_id, 'Integrante')} for row in rows[:20]], 'has_more': len(rows)>20}
 
 
@@ -211,7 +250,7 @@ async def change_state(inquiry_id: UUID, payload: StateInput, background_tasks:B
         raise AppError(409, 'INQUIRY_CHANGED', 'Hay cambios nuevos. Actualiza la conversación antes de cerrarla.')
     if payload.status=='pending':
         if row.family_id!=user.id or row.status not in ('accepted','discarded'):raise AppError(409,'INVALID_TRANSITION','Solo la familia puede reabrir una consulta cerrada.')
-        available=await db.scalar(select(CaregiverListing.user_id).where(CaregiverListing.user_id==row.caregiver_id,CaregiverListing.published.is_(True)))
+        available=await db.scalar(select(CaregiverListing.user_id).where(CaregiverListing.user_id==row.caregiver_id,CaregiverListing.published.is_(True),*await family_visible(db,CaregiverListing.user_id)))
         if available is None:raise AppError(409,'CAREGIVER_UNAVAILABLE','Este perfil no está publicado. Conservas el historial, pero no admite nuevas consultas.')
     elif row.status in ('accepted', 'discarded') or (payload.status == 'accepted' and (row.family_id != user.id or row.status != 'responded')):
         raise AppError(409, 'INVALID_TRANSITION', 'Ese cambio de estado no está disponible para esta consulta.')

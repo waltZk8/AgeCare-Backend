@@ -20,17 +20,24 @@ from app.models.user import User  # noqa: F401
 from app.models.circle import CircleInvitation, CircleMessage, CircleAttachment, EmailConfirmation  # noqa: F401
 from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock  # noqa: F401
 from app.models.marketplace import CaregiverListing, CareInquiry, InquiryMessage  # noqa: F401
+from app.models.caregiver_review import CaregiverReview  # noqa: F401
+from app.models.photo_reaction import PhotoReaction  # noqa: F401
+from app.models.premium import PremiumProfile, CareJobOffer  # noqa: F401
 from app.models.routine import RoutineActivity  # noqa: F401
 from app.models.product import RefreshSession, ProfessionalAsset, NoticeRead, PushSubscription  # noqa: F401
-from app.models.mobile_notices import DeviceToken, HelpAlert  # noqa: F401
+from app.models.mobile_notices import DeviceToken, HelpAlert, ReminderSyncCredential  # noqa: F401
 
 __all__ = ["User", "Patient", "PatientMember"]
 
 from app.models.medication import Medication, ScheduledDose  # noqa: F401
+from app.models.dose_alert import DoseAlert  # noqa: F401
+from app.models.care_note import CareNote  # noqa: F401
 
 from app.models.vital import VitalReading  # noqa: F401
+from app.models.vital_threshold import VitalThreshold  # noqa: F401
 
 from app.models.content_report import ContentReport  # noqa: F401
 from app.models.elder_pairing import ElderDevicePairing, ElderPairing  # noqa: F401
 from app.models.console_feed import ConsoleFeedCursor, ConsoleFeedItem  # noqa: F401
 from app.models.subscription import Subscription  # noqa: F401
+from app.models.moderation import ModerationRemoval  # noqa: F401

@@ -14,7 +14,7 @@ cambio de constraint, no reutilizando esta fila).
 """
 import uuid
 
-from sqlalchemy import Boolean, Enum, ForeignKey, UniqueConstraint
+from sqlalchemy import Boolean, Enum, ForeignKey, UniqueConstraint, false
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -60,6 +60,7 @@ class PatientMember(TimestampMixin, Base):
     # quitar miembros, y es a quien nunca se puede eliminar del círculo de
     # cuidado (endpoints 4.4, 4.5 y 4.8 de la especificación completa).
     is_owner: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    help_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     patient: Mapped["Patient"] = relationship(back_populates="members", lazy="joined")
     user: Mapped["User"] = relationship(back_populates="memberships")

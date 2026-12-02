@@ -23,6 +23,8 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 HELP_CHANNEL = "agecare_help_v1"
 UPDATES_CHANNEL = "agecare_updates_v1"
+AGENDA_CHANGED = "agenda_changed"
+HELP_RING = "help_ring"
 BODIES = {
     "help": "Pidieron ayuda en tu círculo. Abre AgeCare para consultar.",
     "activity_done": "Se marcó una actividad como realizada. Abre AgeCare para consultar.",
@@ -67,21 +69,28 @@ class FcmSender:
             self._expires = now + max(1, min(expires, 3600) - 60)
             return self._token
 
-    async def send(self, client, token, category):
-        help_alert = category == "help"
-        payload = {"message": {
+    async def send(self, client, token, category, extra=None):
+        message = {
             "token": token,
-            "data": {"category": category},
-            "notification": {"title": "AgeCare", "body": BODIES[category]},
-            "android": {
+            "data": {"category": category, **(extra or {})},
+        }
+        if category == AGENDA_CHANGED:
+            message["android"] = {"priority": "HIGH", "ttl": "600s", "collapse_key": AGENDA_CHANGED}
+        elif category == HELP_RING:
+            message["android"] = {"priority": "HIGH", "ttl": "60s"}
+        else:
+            message["notification"] = {"title": "AgeCare", "body": BODIES[category]}
+            if category == 'help' and (extra or {}).get('simulation') == 'true':
+                message['notification']['body'] = 'SIMULACIÓN de pedido de ayuda en tu círculo. Abre AgeCare.'
+            message["android"] = {
                 "priority": "HIGH",
                 "ttl": "3600s",
                 "notification": {
-                    "channel_id": HELP_CHANNEL if help_alert else UPDATES_CHANNEL,
+                    "channel_id": HELP_CHANNEL if category == "help" else UPDATES_CHANNEL,
                     "visibility": "PRIVATE",
                 },
-            },
-        }}
+            }
+        payload = {"message": message}
         url = f"https://fcm.googleapis.com/v1/projects/{self.project_id}/messages:send"
         async with self._requests:
             access = await self._access(client)
@@ -136,7 +145,7 @@ def active_sessions(now):
     )
 
 
-async def deliver_mobile(db, users, category, *, timeout=7.0):
+async def deliver_mobile(db, users, category, *, timeout=7.0, payload_for=None):
     sender = get_sender()
     if sender is None or not users:
         return 0
@@ -146,7 +155,10 @@ async def deliver_mobile(db, users, category, *, timeout=7.0):
 
     async def deliver_one(client, row):
         try:
-            result = await sender.send(client, row.token, category)
+            if payload_for is None:
+                result = await sender.send(client, row.token, category)
+            else:
+                result = await sender.send(client, row.token, category, payload_for(row))
             outcomes.append((row, result))
         except Exception:
             logger.warning("fcm_transport_unavailable")
@@ -158,9 +170,12 @@ async def deliver_mobile(db, users, category, *, timeout=7.0):
                 RefreshSession.family_id == DeviceToken.family_id,
                 *active_sessions(now),
             ).exists()
-            rows = list(await db.scalars(select(DeviceToken).options(undefer(DeviceToken.token)).where(
-                DeviceToken.user_id.in_(users), active,
-            )))
+            devices = select(DeviceToken).options(undefer(DeviceToken.token)).where(DeviceToken.user_id.in_(users), active)
+            if category == AGENDA_CHANGED:
+                devices = devices.where(DeviceToken.agenda_sync.is_(True))
+            if category == HELP_RING:
+                devices = devices.where(DeviceToken.help_ring.is_(True))
+            rows = list(await db.scalars(devices))
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(3, connect=2), follow_redirects=False,
                 trust_env=False, transport=sender.transport,

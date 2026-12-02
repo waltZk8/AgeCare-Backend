@@ -1,16 +1,18 @@
-﻿"""Pull console feeds without holding a database connection during HTTP requests."""
+"""Pull console feeds without holding a database connection during HTTP requests."""
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import AliasChoices, AwareDatetime, BaseModel, Field, ValidationError
+from pydantic import AliasChoices, AwareDatetime, BaseModel, BeforeValidator, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.integrations.console_client import configured, console
+from app.integrations.console_outbound import send_pending_caregivers
+from app.integrations.console_delivery import send_pending
 from app.models.console_feed import ConsoleFeedCursor, ConsoleFeedItem
 
 log = logging.getLogger(__name__)
@@ -32,11 +34,19 @@ class Change(BaseModel):
     updated_at: AwareDatetime
 
 
+def secure_url(value):
+    """La app solo abre o reproduce direcciones HTTPS."""
+    return value if isinstance(value, str) and value.startswith("https://") else None
+
+
+SecureUrl = Annotated[str | None, BeforeValidator(secure_url)]
+
+
 class Content(BaseModel):
     kind: Literal["news", "joke"] = Field(validation_alias=AliasChoices("type", "kind"))
     title: str
     body: str
-    audio_url: str | None = None
+    audio_url: SecureUrl = None
     published_at: AwareDatetime | None = None
 
 
@@ -51,18 +61,29 @@ class Product(BaseModel):
     name: str | None = None
     title: str | None = None
     description: str | None = None
+    category: str | None = None
+    vendor: str | None = None
     price_clp: int | None = Field(default=None, ge=0)
+    external_url: SecureUrl = None
+    image_url: SecureUrl = None
 
 
 class Plan(BaseModel):
     plan: str = Field(min_length=1, validation_alias=AliasChoices("plan", "id", "code", "name"))
-    price_clp: int = Field(ge=0, strict=True)
+    # La consola publica sin precio los planes que aún no lo tienen configurado.
+    price_clp: int | None = Field(default=None, ge=0, strict=True)
+    name: str | None = None
+    is_paid: bool | None = None
+    billing_unit: str | None = None
 
 
 class LegalDocument(BaseModel):
-    document: str = Field(min_length=1, validation_alias=AliasChoices("document", "type", "kind", "document_type"))
-    version: str
+    document: str = Field(min_length=1, validation_alias=AliasChoices(
+        "doc_type", "document", "type", "kind", "document_type"))
+    version: str = Field(min_length=1, validation_alias=AliasChoices("semver", "version"))
     requires_reacceptance: bool = Field(validation_alias=AliasChoices("requires_reacceptance", "requires_reaccept"))
+    effective_date: str | None = None
+    content_md: str | None = None
     title: str | None = None
     body: str | None = None
     url: str | None = None
@@ -190,9 +211,14 @@ async def sync_once(client=console, sessions=AsyncSessionLocal):
             await sync_feed(feed, fetch, sessions)
         except Exception:
             log.warning("Console feed sync failed (%s)", feed)
+    await send_pending(sessions=sessions)
 
 
 async def run_periodically():
     while True:
         await sync_once()
+        try:
+            await send_pending_caregivers()
+        except Exception:
+            log.warning("Console caregiver retry failed")
         await asyncio.sleep(get_settings().console_sync_interval_seconds)

@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,7 +47,7 @@ class Reading(BaseModel):
 
 class Batch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["simulator"]
+    source: Literal["simulator", "manual"]
     readings: list[Reading] = Field(min_length=1, max_length=100)
 
 
@@ -70,13 +70,14 @@ def dto(row):
 async def ingest(
     patient_id: UUID,
     payload: Batch,
+    tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     membership = await member(db, patient_id, user)
     if membership.role not in (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER):
         raise forbidden()
-    if not WearableSimulatorSettings().wearable_simulator_enabled:
+    if payload.source == "simulator" and not WearableSimulatorSettings().wearable_simulator_enabled:
         raise AppError(
             409,
             "SIMULATOR_DISABLED",
@@ -88,9 +89,10 @@ async def ingest(
     count = await db.scalar(
         select(func.count())
         .select_from(VitalReading)
-        .where(VitalReading.patient_id == patient_id, VitalReading.source == "simulator")
+        .where(VitalReading.patient_id == patient_id, VitalReading.source.in_(("simulator", "manual")))
     )
     inserted = 0
+    alerts_created = 0
     for r in payload.readings:
         existing = await db.scalar(
             select(VitalReading).where(
@@ -100,7 +102,7 @@ async def ingest(
         )
         if existing:
             if (
-                existing.source != "simulator"
+                existing.source != payload.source
                 or existing.type != r.type
                 or existing.value != r.value
                 or utc(existing.measured_at) != r.measured_at.astimezone(UTC)
@@ -115,8 +117,8 @@ async def ingest(
             select(VitalReading).where(
                 VitalReading.patient_id == patient_id,
                 VitalReading.type == r.type,
-                VitalReading.measured_at == r.measured_at,
-                VitalReading.source == "simulator",
+                VitalReading.measured_at == r.measured_at.astimezone(UTC),
+                VitalReading.source == payload.source,
             )
         )
         if existing:
@@ -129,8 +131,7 @@ async def ingest(
             raise AppError(
                 409, "VITAL_LIMIT", "Se alcanzó el límite de lecturas del piloto."
             )
-        db.add(
-            VitalReading(
+        reading = VitalReading(
                 patient_id=patient_id,
                 author_id=user.id,
                 client_id=r.client_id,
@@ -138,16 +139,21 @@ async def ingest(
                 value=r.value,
                 unit=UNITS[r.type],
                 measured_at=r.measured_at.astimezone(UTC),
-                source="simulator",
+                source=payload.source,
             )
-        )
+        db.add(reading)
         await db.flush()
+        from app.features.clinical_alerts import alert_for_reading
+        alerts_created += int(await alert_for_reading(db, reading))
         inserted += 1
     await db.commit()
+    from app.jobs.dose_alerts import dispatch_pending
+    if alerts_created:
+        tasks.add_task(dispatch_pending)
     return {
         "inserted": inserted,
         "duplicates": len(payload.readings) - inserted,
-        "source": "simulator",
+        "source": payload.source,
         "clinical_verified": False,
     }
 

@@ -1,5 +1,6 @@
 import base64
 import io
+import asyncio
 import unittest
 from datetime import date
 from uuid import uuid4
@@ -17,6 +18,7 @@ from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.enums import RoleType
+from app.models.medication import ScheduledDose
 from app.models.shared_care import CirclePhoto, PhotoStorageLock
 
 
@@ -42,6 +44,7 @@ class MedicationTests(unittest.IsolatedAsyncioTestCase):
                 instant = RealDateTime(2026, 11, 5, 12, 0, tzinfo=timezone.utc)
                 return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
 
+        self.fixed_clock = FixedDateTime
         self.clock = patch("app.features.medications.datetime", FixedDateTime)
         self.clock.start()
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -197,6 +200,26 @@ class MedicationTests(unittest.IsolatedAsyncioTestCase):
         ).json()["items"]
         dose = doses[0]
         self.assertTrue(dose["can_log"])
+        for role in ["elder", "caregiver", "family", "doctor"]:
+            listing = (await self.client.get(
+                self.path + "/doses", headers=self.headers(role)
+            )).json()
+            self.assertEqual(listing["can_receive_medication_reminders"], role in ["elder", "caregiver"])
+            self.assertEqual(listing["can_record_doses"], role == "caregiver")
+        with patch("app.features.routine.datetime", self.fixed_clock):
+            for role in ["elder", "caregiver", "family"]:
+                reminders = (await self.client.get(
+                    self.path + "/reminders", headers=self.headers(role)
+                )).json()
+                kinds = {item["kind"] for item in reminders["entries"]}
+                self.assertEqual("dose" in kinds, role in ["elder", "caregiver"])
+        read_url = "/api/v1/doses/" + dose["dose_id"]
+        elder = await self.client.get(read_url, headers=self.headers("elder"))
+        self.assertEqual(elder.status_code, 200)
+        self.assertEqual(elder.json()["instructions"], "Solo pruebas")
+        self.assertFalse(elder.json()["can_log"])
+        for role in ["family", "doctor", "outsider"]:
+            self.assertEqual((await self.client.get(read_url, headers=self.headers(role))).status_code, 403)
         url = "/api/v1/doses/" + dose["dose_id"] + "/log"
         payload = {"status": "omitted", "reason": "Prueba ficticia", "version": 1}
         for role in ["family", "doctor", "elder", "outsider"]:
@@ -212,6 +235,11 @@ class MedicationTests(unittest.IsolatedAsyncioTestCase):
             url, headers=self.headers("caregiver"), json=payload
         )
         self.assertEqual(logged.status_code, 200, logged.text)
+        closed = await self.client.get(read_url, headers=self.headers("elder"))
+        self.assertEqual(closed.status_code, 200)
+        self.assertEqual(closed.json()["reminder_status"], "recorded")
+        self.assertEqual(closed.json()["time"], dose["time"])
+        self.assertEqual((await self.client.get(read_url, headers=self.headers("outsider"))).status_code, 403)
         self.assertEqual(logged.json()["version"], 2)
         repeat = await self.client.post(
             url, headers=self.headers("caregiver"), json=payload
@@ -227,17 +255,58 @@ class MedicationTests(unittest.IsolatedAsyncioTestCase):
             ).status_code,
             409,
         )
-        future = doses[-1]
+        future_dose = doses[-1]
         self.assertEqual(
-            (
-                await self.client.post(
-                    "/api/v1/doses/" + future["dose_id"] + "/log",
-                    headers=self.headers("caregiver"),
-                    json={"status": "taken", "version": 1},
-                )
-            ).status_code,
+            (await self.client.post(
+                "/api/v1/doses/" + future_dose["dose_id"] + "/log",
+                headers=self.headers("caregiver"),
+                json={"status": "taken", "version": 1},
+            )).status_code,
             409,
         )
+        plan_id = created.json()["medication_id"]
+        await self.client.post(
+            self.path + "/medications/" + plan_id + "/discontinue",
+            headers=self.headers("family"), json={"version": 1},
+        )
+        suspended = await self.client.get(
+            "/api/v1/doses/" + future_dose["dose_id"], headers=self.headers("elder"),
+        )
+        self.assertEqual(suspended.json()["reminder_status"], "suspended")
+        self.assertEqual(suspended.json()["time"], future_dose["time"])
+
+    async def test_expired_horizon_is_extended_by_both_reads_without_backfill(self):
+        from datetime import timedelta, timezone
+        from app.features.medications import datetime
+
+        self.assertEqual((await self.create()).status_code, 201)
+        old = datetime.now(timezone.utc)
+        future = old + timedelta(days=20)
+
+        class Later(self.fixed_clock):
+            @classmethod
+            def now(cls, tz=None):
+                return future.astimezone(tz) if tz else future.replace(tzinfo=None)
+
+        async with self.sessions() as db:
+            before = set(await db.scalars(select(ScheduledDose.id)))
+        headers = self.headers("elder")
+        with patch("app.features.medications.datetime", Later), patch("app.features.routine.datetime", Later):
+            # Different entry points can be the first reader after weeks offline.
+            urls = [self.path + "/doses", self.path + "/reminders"] * 2
+            reads = await asyncio.gather(*(self.client.get(url, headers=headers) for url in urls))
+            for response in reads:
+                self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(reads[0].json()["items"])
+            self.assertTrue(any(row["kind"] == "dose" for row in reads[1].json()["entries"]))
+            async with self.sessions() as db:
+                new_rows = [row for row in await db.scalars(select(ScheduledDose)) if row.id not in before]
+            self.assertEqual(len(new_rows), 27)
+            self.assertTrue(all(row.scheduled_at.replace(tzinfo=timezone.utc) >= future for row in new_rows))
+            self.assertEqual(len({row.scheduled_at for row in new_rows}), len(new_rows))
+            with patch("app.features.medications.generate_doses", new_callable=AsyncMock) as generator:
+                await self.client.get(self.path + "/doses?page=2", headers=headers)
+                generator.assert_not_awaited()
 
     async def test_edit_conflict_and_historical_snapshot(self):
         created = await self.create()

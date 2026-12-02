@@ -20,6 +20,7 @@ from app.features.shared_care import normalize_photo
 from app.features.push import notify_members
 from app.models.circle import CircleMessage, CircleAttachment
 from app.models.shared_care import PhotoStorageLock
+from app.features.moderation_removals import visible
 from app.models.user import User
 router = APIRouter(prefix='/patients/{patient_id}/messages', tags=['chat-attachments'])
 workers = anyio.CapacityLimiter(1)
@@ -95,6 +96,10 @@ async def upload(patient_id: UUID, request: Request, background_tasks: Backgroun
         raise AppError(413, 'CHAT_FILE_TOO_LARGE', 'Fotos: máximo 2 MB. Audio: máximo 3 MB y 60 segundos.')
     if payload.kind == 'image':
         require_capability(membership, 'photos.read')
+        from app.models.enums import RoleType
+        if membership.role==RoleType.CAREGIVER:
+            from app.features.caregiver_plan import require_feature
+            await require_feature(db,user,'family_photos')
     digest = hashlib.sha256(payload.kind.encode() + b'\x00' + payload.text.encode() + b'\x00' + raw).hexdigest()
     await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     old = await db.scalar(select(CircleMessage).where(CircleMessage.author_id == user.id, CircleMessage.client_id == payload.client_id))
@@ -132,7 +137,7 @@ async def upload(patient_id: UUID, request: Request, background_tasks: Backgroun
 async def read(patient_id: UUID, message_id: UUID, response: Response, db=Depends(get_db), user=Depends(get_current_user)):
     membership = await member(db, patient_id, user)
     require_capability(membership, 'chat.read')
-    row = await db.scalar(select(CircleAttachment).options(undefer(CircleAttachment.content)).where(CircleAttachment.message_id == message_id, CircleAttachment.patient_id == patient_id))
+    row = await db.scalar(select(CircleAttachment).options(undefer(CircleAttachment.content)).where(CircleAttachment.message_id == message_id, CircleAttachment.patient_id == patient_id, visible('chat_message', CircleAttachment.message_id)))
     if row is None:
         raise not_found()
     if row.kind == 'image':

@@ -1,0 +1,96 @@
+﻿INFORME F2 · AVISOS, RECORDATORIOS Y NECESITO AYUDA
+
+1. Arquitectura, UX y valor
+
+- Android usa cl.agecare.app y cl.agecare.app.qa en QA. Conserva la variable de identificador oficial y la verificación de firma. Google Services se incorpora al build solo si la configuración local tiene un cliente para el identificador efectivo.
+- FCM HTTP v1 funciona por separado del web push. El backend valida la configuración antes de habilitarlo, mantiene un máximo de cinco dispositivos por usuario y filtra sesiones activas. Los avisos muestran contenido genérico.
+- Necesito ayuda pide confirmación, inicia la alarma local antes de esperar la respuesta de red y mantiene al alcance el marcador y Detener alarma. La alarma tiene un límite de 60 segundos. La bandeja muestra pedidos de ayuda y actividades realizadas a familiares y cuidadores autorizados. El servidor guarda el pedido antes de intentar el envío.
+- Los recordatorios reúnen tomas de las próximas 24 horas, actividades pendientes de siete días y controles a las 09:00 de Santiago. Se seleccionan los 60 más próximos entre los círculos activos. La ausencia de permiso de una fuente permite conservar las otras. Los avisos locales tienen su propio canal, separado de los avisos remotos.
+- El pedido usa un UUID para el reintento. El servidor limita los pedidos nuevos a tres por minuto y aplica un límite adicional por proceso de doce intentos por minuto por usuario. Una actividad revertida a pendiente no se anuncia como realizada.
+
+2. Riesgos y límites
+
+- Riesgo crítico de uso. AgeCare no es un servicio de emergencias. La aceptación por FCM no verifica la entrega ni la lectura. El sistema operativo, la conectividad y el estado del teléfono pueden afectar el sonido y la entrega.
+- La validación de FCM y de los flujos móviles se hizo con datos ficticios, transportes simulados y puertos sustituidos.
+- El artefacto de Google Services 4.6.0 no estaba en la caché consultada. La compatibilidad con AGP 9.1.0 sigue sin comprobarse mediante compilación. Claude tiene a cargo el APK conforme al brief.
+- La migración fue probada en SQLite y se generó SQL para PostgreSQL en ambos sentidos. Sigue pendiente aplicarla en PostgreSQL aislado. Falta validar en Android físico el permiso, el audio, el marcador y la entrega de FCM con credenciales legítimas. iOS conserva el flujo de arranque y sus recordatorios existentes en código. La integración nativa iOS queda pendiente.
+- El SDK de Flutter marca las APIs de tokens como obsoletas. Se conservó deliberadamente el token de registro que utiliza message.token en HTTP v1. El reemplazo del SDK entrega un ID de instalación y requiere una migración conjunta verificada.
+- Un cierre sin conexión puede impedir confirmar la revocación. Un aviso genérico aceptado antes del cierre puede llegar hasta que venza su tiempo de entrega.
+
+3. Validación y archivos
+
+- Backend completo con .venv-localqa y datos ficticios, en cuatro grupos con 30 archivos y salida 0 en los cuatro. Pasaron 317 pruebas y 110 subpruebas, se omitió una prueba de Spike que requiere PostgreSQL real y quedaron 73 advertencias contabilizadas entre grupos.
+- Flutter analyze --no-pub terminó sin incidencias.
+- Flutter test --no-pub completo aprobó 356 pruebas. La ejecución focalizada aprobó 33 pruebas.
+- Alembic tiene una sola revisión de cabecera, mobile_notices_20261201. Se comprobó en SQLite la secuencia de subida, bajada y nueva subida, y se generó el SQL de subida y bajada para PostgreSQL sin conexión.
+- Los dos WAV generados son idénticos. Cada uno pesa 64.044 bytes y tiene SHA-256 39719D3E300AB5CA6E83A3F9022805CCD6D9FE868EFC28FAF362E1968CC34B25.
+
+Registros
+- backend/qa-f2-backend-final.log y los registros de sus grupos
+- backend/qa-f2-migration.log
+- frontend/build/qa-f2-analyze.log
+- frontend/build/qa-f2-flutter-suite.log
+
+Guía operativa
+- backend/docs/modulos/avisos.md
+
+Archivos de implementación y prueba
+
+- backend/alembic/versions/20261201_mobile_notices.py
+- backend/app/api/router.py
+- backend/app/core/config.py
+- backend/app/features/assistant_router.py
+- backend/app/features/auth/password_recovery.py
+- backend/app/features/auth/sessions.py
+- backend/app/features/elder_pairing.py
+- backend/app/features/fcm.py
+- backend/app/features/help_alerts.py
+- backend/app/features/notifications.py
+- backend/app/features/push.py
+- backend/app/features/routine.py
+- backend/app/main.py
+- backend/app/models/__init__.py
+- backend/app/models/mobile_notices.py
+- backend/docs/modulos/asistente.md
+- backend/docs/modulos/avisos.md
+- backend/requirements.txt
+- backend/tests/test_mobile_notices.py
+- backend/tests/test_password_recovery.py
+- frontend/android/settings.gradle.kts
+- frontend/android/app/build.gradle.kts
+- frontend/android/app/src/main/AndroidManifest.xml
+- frontend/android/app/src/main/kotlin/cl/agecare/app/MainActivity.kt
+- frontend/android/app/src/main/kotlin/cl/agecare/app/HealthPrivacyActivity.kt
+- frontend/android/app/src/main/res/raw/agecare_help_alarm.wav
+- frontend/assets/audio/agecare_help_alarm.wav
+- frontend/tool/generate_help_alarm.py
+- frontend/pubspec.yaml
+- frontend/docs/modulos/spike_activacion.md
+- frontend/integration_test/mobile_medications_test.dart
+- frontend/lib/core/network/api_client.dart
+- frontend/lib/core/reminders/local_notices.dart
+- frontend/lib/core/reminders/mobile_push.dart
+- frontend/lib/core/reminders/reminder_service.dart
+- frontend/lib/features/auth/presentation/providers/session_provider.dart
+- frontend/lib/features/medications/medications_panel.dart
+- frontend/lib/features/notifications/help_alarm_screen.dart
+- frontend/lib/features/notifications/notifications_screen.dart
+- frontend/lib/features/notifications/phone_push_settings.dart
+- frontend/lib/features/notifications/reminder_settings.dart
+- frontend/lib/features/patients/presentation/screens/elder_home.dart
+- frontend/lib/features/patients/presentation/screens/patient_workspace_screen.dart
+- frontend/lib/features/routine/presentation/routine_panel.dart
+- frontend/lib/main.dart
+- frontend/test/mobile_notices_test.dart
+- frontend/test/medications_test.dart
+- frontend/test/notifications_test.dart
+- frontend/test/reminder_service_test.dart
+- frontend/test/routine_test.dart
+
+Rutas anteriores de los dos archivos Kotlin movidos
+- frontend/android/app/src/main/kotlin/com/example/agecare_frontend/MainActivity.kt
+- frontend/android/app/src/main/kotlin/com/example/agecare_frontend/HealthPrivacyActivity.kt
+
+[Autoevaluación de responsabilidad y calidad]
+Se usaron las dependencias ya presentes y se fijó la versión instalada de cryptography. Las pruebas locales respaldan los comportamientos cubiertos. La verificación nativa y la entrega real continúan pendientes, por lo que el alcance actual no permite certificar QA al 100 %.
+

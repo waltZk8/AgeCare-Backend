@@ -17,6 +17,8 @@ class CaregiverListing(Base):
     years_experience: Mapped[int] = mapped_column(Integer)
     published: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    # Huella del perfil que la consola ya recibió.
+    console_digest: Mapped[str | None] = mapped_column(String(64))
     __table_args__ = (CheckConstraint('years_experience >= 0 AND years_experience <= 60'),)
 
 

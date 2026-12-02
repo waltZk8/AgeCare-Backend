@@ -16,6 +16,7 @@ from uuid import uuid4
 sqlite3.register_adapter(uuid.UUID, lambda value: str(value))
 
 import httpx
+from console_delivery_fixtures import DeliveryAwareTransport
 from pydantic import SecretStr
 from sqlalchemy import JSON, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -68,7 +69,13 @@ class SupportTicketsTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
             await connection.execute(text(RAW_TABLES))
+        from console_delivery_fixtures import delivery_columns
+        async with self.engine.begin() as connection:
+            await delivery_columns(connection)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        delivery_session_patch = patch("app.core.database.AsyncSessionLocal", self.sessions)
+        delivery_session_patch.start()
+        self.addCleanup(delivery_session_patch.stop)
 
         async def database():
             async with self.sessions() as db:
@@ -76,7 +83,7 @@ class SupportTicketsTests(unittest.IsolatedAsyncioTestCase):
 
         app.dependency_overrides[get_db] = database
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            transport=DeliveryAwareTransport(app=app), base_url="http://testserver"
         )
         async with self.sessions() as db:
             self.users = {}
@@ -159,8 +166,11 @@ class SupportTicketsTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             await db.execute(text("ALTER TABLE support_tickets ADD COLUMN priority TEXT DEFAULT 'medium'"))
             await db.execute(text("ALTER TABLE support_tickets ADD COLUMN plan TEXT"))
-            await db.execute(text("CREATE TABLE support_user_replies (id TEXT PRIMARY KEY, ticket_id TEXT, body TEXT)"))
+            await db.execute(text("CREATE TABLE support_user_replies (id TEXT PRIMARY KEY, ticket_id TEXT, body TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"))
             await db.commit()
+        from console_delivery_fixtures import delivery_columns
+        async with self.engine.begin() as connection:
+            await delivery_columns(connection)
         with patch("app.integrations.console_client.get_settings", return_value=settings), \
                 patch.object(console, "transport", httpx.MockTransport(respond)):
             created = await self.create_ticket()
@@ -219,7 +229,8 @@ class SupportTicketsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(response.json()["error"]), {"code", "message", "details", "request_id"})
         self.assertEqual((await self.notify(payload, "")).status_code, 422)
         wrong_owner = payload | dict(user_id=str(self.users["caregiver"][0].id))
-        self.assertEqual((await self.notify(wrong_owner, "retry")).status_code, 404)
+        ignored = await self.notify(wrong_owner, "retry")
+        self.assertEqual((ignored.status_code, ignored.json()), (200, {"created": False, "ignored": True}))
         self.assertEqual((await self.notify(payload, "retry")).status_code, 201)
 
     async def test_receiver_resolves_without_reply(self):
