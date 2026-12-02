@@ -157,8 +157,8 @@ async def assistant(patient_id:UUID,payload:Question,db:AsyncSession=Depends(get
                 'model': settings.ai_model, 'answer_kind': 'app_help',
                 'reference_date': today.isoformat()}
     context={'condiciones_registradas':patient.conditions[:20],'notas_del_perfil':(patient.notes or '')[:2000]}
-    future=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.control_date>=today).order_by(CareControl.control_date,CareControl.id).limit(10)))
-    past=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.control_date<today).order_by(CareControl.control_date.desc(),CareControl.id).limit(10)))
+    future=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.kind=='control',CareControl.control_date>=today).order_by(CareControl.control_date,CareControl.id).limit(10)))
+    past=list(await db.scalars(select(CareControl).where(CareControl.patient_id==patient_id,CareControl.kind=='control',CareControl.control_date<today).order_by(CareControl.control_date.desc(),CareControl.id).limit(10)))
     context['controles_registrados']=[{'fecha':row.control_date.isoformat(),'notas':row.notes[:1200]} for row in future+past]
     try:
         day = requested_day(payload.text, today) if routine_question(payload.text) else today

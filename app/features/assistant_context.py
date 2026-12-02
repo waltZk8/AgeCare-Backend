@@ -13,6 +13,7 @@ from app.models.medication import Medication, ScheduledDose
 from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.vital import VitalReading
+from app.features.moderation_removals import visible
 
 
 def local_stamp(value):
@@ -84,6 +85,7 @@ async def circle_context(db, patient, membership, now):
     moods = {f'Hoy me siento {m}.': m for m in ('bien', 'regular', 'mal')}
     row = (await db.execute(select(CircleMessage.text, CircleMessage.created_at).where(
         CircleMessage.patient_id == pid, CircleMessage.author_role == RoleType.ELDER,
+        visible('chat_message', CircleMessage.id),
         or_(*(CircleMessage.text.startswith(s) for s in moods)))
         .order_by(CircleMessage.created_at.desc(), CircleMessage.id.desc()).limit(1))).first()
     if row:

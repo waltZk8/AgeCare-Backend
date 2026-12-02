@@ -11,6 +11,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 
 import httpx
+from console_delivery_fixtures import DeliveryAwareTransport
 from sqlalchemy import JSON, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -35,6 +36,9 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        delivery_session_patch = patch("app.core.database.AsyncSessionLocal", self.sessions)
+        delivery_session_patch.start()
+        self.addCleanup(delivery_session_patch.stop)
         columns = [Patient.__table__.c.conditions, Patient.__table__.c.extra]
         for column in columns:
             self.addCleanup(setattr, column, "type", column.type)
@@ -46,7 +50,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 yield db
         app.dependency_overrides[get_db] = database
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+        self.client = httpx.AsyncClient(transport=DeliveryAwareTransport(app=app), base_url="http://testserver")
         self.family, self.caregiver = [
             User(id=uuid4(), full_name="Prueba", email=f"{role.value}@example.invalid",
                  profile_role=role, password_hash="fixture", email_verified=True)

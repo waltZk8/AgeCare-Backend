@@ -1,5 +1,5 @@
 """Rutina compartida con autorización por membresía y horarios de Santiago."""
-from app.features.push import notify_members, notify_user
+from app.features.push import notify_agenda_changed, notify_members, notify_user
 
 from datetime import date, time, datetime, timedelta, timezone
 from importlib.resources import files
@@ -15,10 +15,11 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
-from app.core.capabilities import require_capability, capabilities
+from app.core.capabilities import MEDICATION_REMINDER_ROLES, require_capability, capabilities
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.routine import RoutineActivity
+from app.models.medication import Medication, ScheduledDose
 from app.models.shared_care import CareControl
 from app.models.user import User
 
@@ -28,31 +29,80 @@ UTC = timezone.utc
 router = APIRouter(prefix='/patients/{patient_id}/activities', tags=['routine'])
 reminders_router = APIRouter(prefix='/patients/{patient_id}/reminders', tags=['routine'])
 EDITORS = (RoleType.FAMILY, RoleType.CAREGIVER)
+REMINDER_ROLES = (RoleType.ELDER, RoleType.FAMILY, RoleType.CAREGIVER)
 
 
 @reminders_router.get('')
-async def reminder_times(patient_id: UUID, response: Response, db=Depends(get_db), user=Depends(get_current_user)):
+async def reminder_times(
+    patient_id: UUID,
+    response: Response,
+    tracked: list[UUID] = Query(default=[], max_length=60),
+    dose_hours: int = Query(24, ge=24, le=72),
+    db=Depends(get_db),
+    user=Depends(get_current_user),
+):
     membership = await member(db, patient_id, user)
-    if membership.role not in (RoleType.ELDER, RoleType.FAMILY, RoleType.CAREGIVER):
+    if membership.role not in REMINDER_ROLES:
         raise forbidden()
+    response.headers['Cache-Control'] = 'private, no-store'
+    return await calendar_entries(db, membership, tracked, dose_hours)
+
+
+async def calendar_entries(db, membership, tracked, dose_hours):
+    patient_id = membership.patient_id
     now = datetime.now(UTC)
     limit = now + timedelta(days=7)
     day = now.astimezone(SANTIAGO).date()
-    response.headers['Cache-Control'] = 'private, no-store'
     activities = []
+    entries = []
     if 'routine.read' in capabilities(membership):
-        activities = list(await db.scalars(select(RoutineActivity.scheduled_at).where(
+        pending = select(RoutineActivity.id, RoutineActivity.scheduled_at).where(
             RoutineActivity.patient_id == patient_id,
             RoutineActivity.completed_at.is_(None),
+        )
+        activities = (await db.execute(pending.where(
             RoutineActivity.scheduled_at > now, RoutineActivity.scheduled_at <= limit,
-        ).order_by(RoutineActivity.scheduled_at).limit(60)))
-    controls = await db.scalars(select(CareControl.control_date).where(
-        CareControl.patient_id == patient_id,
+        ).order_by(RoutineActivity.scheduled_at, RoutineActivity.id).limit(60))).all()
+        entries = [{'kind': 'activity', 'id': item, 'at': utc(at)} for item, at in activities]
+        if tracked:
+            recent = (await db.execute(pending.where(
+                RoutineActivity.id.in_(tracked), RoutineActivity.scheduled_at <= now,
+            ))).all()
+            entries.extend({'kind': 'activity', 'id': item, 'at': utc(at)} for item, at in recent)
+    controls = (await db.execute(select(CareControl.id, CareControl.control_date).where(
+        CareControl.patient_id == patient_id, CareControl.kind == 'control',
         CareControl.control_date.between(day, day + timedelta(days=7)),
-    ).order_by(CareControl.control_date).limit(200))
-    dates = [datetime.combine(date, time(9), tzinfo=SANTIAGO).astimezone(UTC) for date in controls]
-    return {'times': sorted([*(utc(instant) for instant in activities),
-                             *(instant for instant in dates if now < instant <= limit)])[:60]}
+    ).order_by(CareControl.control_date, CareControl.id).limit(200))).all()
+    dates = []
+    for item, date in controls:
+        at = datetime.combine(date, time(9), tzinfo=SANTIAGO).astimezone(UTC)
+        if now < at <= limit:
+            dates.append(at)
+            entries.append({'kind': 'control', 'id': item, 'at': at})
+    can_receive = membership.role in MEDICATION_REMINDER_ROLES
+    if can_receive:
+        # Medications share Santiago's calendar helpers from this module.
+        from app.features.medications import extend_patient_horizon
+
+        await extend_patient_horizon(db, patient_id, now)
+        pending = select(ScheduledDose.id, ScheduledDose.scheduled_at).join(
+            Medication, Medication.id == ScheduledDose.medication_id,
+        ).where(ScheduledDose.patient_id == patient_id, ScheduledDose.status == 'pending',
+                Medication.discontinued_at.is_(None))
+        doses = (await db.execute(pending.where(
+            ScheduledDose.scheduled_at > now,
+            ScheduledDose.scheduled_at <= now + timedelta(hours=dose_hours),
+        ).order_by(ScheduledDose.scheduled_at, ScheduledDose.id).limit(60))).all()
+        if tracked:
+            doses += (await db.execute(pending.where(
+                ScheduledDose.id.in_(tracked), ScheduledDose.scheduled_at <= now,
+            ))).all()
+        entries.extend({'kind': 'dose', 'id': item, 'at': utc(at)} for item, at in doses)
+    return {
+        'times': sorted([*(utc(at) for _, at in activities), *dates])[:60],
+        'entries': sorted(entries, key=lambda entry: entry['at']),
+        'can_receive_medication_reminders': can_receive,
+    }
 
 
 def local_instant(day, clock):
@@ -143,6 +193,7 @@ async def create(patient_id: UUID, payload: ActivityCreate, background_tasks:Bac
     row = RoutineActivity(patient_id=patient_id,author_id=user.id,client_id=payload.client_id,title=payload.title,notes=payload.notes,scheduled_at=scheduled)
     db.add(row)
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id)
     background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
     return dto(row,membership,user)
 
@@ -167,6 +218,7 @@ async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, backg
     row.title,row.notes,row.scheduled_at = payload.title,payload.notes,local_instant(payload.activity_date,payload.activity_time)
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id)
     background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
     return dto(row,membership,user)
 
@@ -184,16 +236,18 @@ async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivitySt
     row.completed_by = user.id if payload.status == 'done' else None
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id)
     background_tasks.add_task(notify_members, patient_id, user.id, 'routine.read',
                               'activity_done' if payload.status == 'done' else 'update')
     return dto(row,membership,user)
 
 
 @router.delete('/{activity_id}',status_code=204)
-async def delete(patient_id: UUID, activity_id: UUID, version: int = Query(...,ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def delete(patient_id: UUID, activity_id: UUID, background_tasks: BackgroundTasks, version: int = Query(...,ge=1), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db,patient_id,user)
     if membership.role not in EDITORS:
         raise forbidden()
     row = await locked(db,patient_id,activity_id,version)
     await db.delete(row)
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id)

@@ -54,8 +54,11 @@ from app.features.notifications import router as notifications_router
 from app.features.push import router as push_router
 api_v1_router.include_router(notifications_router)
 api_v1_router.include_router(push_router)
-from app.features.help_alerts import router as help_alerts_router
+from app.features.reminder_sync import router as reminder_sync_router
+api_v1_router.include_router(reminder_sync_router)
+from app.features.help_alerts import router as help_alerts_router, response_router as help_response_router
 api_v1_router.include_router(help_alerts_router)
+api_v1_router.include_router(help_response_router)
 
 from app.features.chat_attachments import router as chat_attachments_router
 api_v1_router.include_router(chat_attachments_router)
@@ -89,3 +92,23 @@ api_v1_router.include_router(moderation_router)
 
 from app.features.console_feed import router as console_feed_router
 api_v1_router.include_router(console_feed_router)
+
+from app.features.clinical_files import router as clinical_files_router
+api_v1_router.include_router(clinical_files_router)
+
+from app.features.dose_alerts import router as dose_alerts_router
+api_v1_router.include_router(dose_alerts_router)
+
+from app.features.care_notes import router as care_notes_router
+api_v1_router.include_router(care_notes_router)
+
+from app.features.clinical_alerts import router as clinical_alerts_router
+api_v1_router.include_router(clinical_alerts_router)
+
+from app.features.wellbeing import router as wellbeing_router
+api_v1_router.include_router(wellbeing_router)
+
+from app.features.caregiver_reviews import router as caregiver_reviews_router
+api_v1_router.include_router(caregiver_reviews_router)
+from app.features.caregiver_plan import router as caregiver_plan_router
+api_v1_router.include_router(caregiver_plan_router)

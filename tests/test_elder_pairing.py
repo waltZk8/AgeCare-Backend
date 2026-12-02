@@ -542,6 +542,9 @@ class ElderPairingTests(unittest.IsolatedAsyncioTestCase):
     async def test_removal_revokes_access_refresh_and_outstanding_pairing(self):
         first = await self.make_code()
         session = (await self.redeem(first["short_code"])).json()
+        issued = await self.client.post("/api/v1/reminder-sync/credential",
+            headers={"Authorization": "Bearer " + session["access_token"]})
+        self.assertEqual(issued.status_code, 200)
         outstanding = await self.make_code()
         route = f"/api/v1/patients/{self.patient.id}/members/elder"
         self.assert_error(await self.client.delete(route, headers=self.headers(self.relative)), 404, "NOT_FOUND")
@@ -549,6 +552,9 @@ class ElderPairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.delete(route, headers=self.headers(self.owner))).status_code, 204)
         self.assert_error(await self.me(session), 401, "UNAUTHORIZED")
         self.assert_error(await self.refresh(session), 401, "UNAUTHORIZED")
+        self.assert_error(await self.client.post("/api/v1/reminder-sync/calendar",
+            headers={"Authorization": "Bearer " + issued.json()["token"]},
+            json={"circles": [{"id": str(self.patient.id)}]}), 401, "REMINDER_SYNC_REJECTED")
         self.assert_invalid(await self.redeem(self.secret(outstanding)))
         async with self.sessions() as db:
             self.assertIsNone(await db.scalar(select(PatientMember.id).where(

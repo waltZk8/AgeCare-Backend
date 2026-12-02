@@ -30,7 +30,7 @@ from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 from app.models.product import PushSubscription, RefreshSession
-from app.models.mobile_notices import DeviceToken
+from app.models.mobile_notices import DeviceToken, ReminderSyncCredential
 from app.models.user import User
 
 logger = logging.getLogger("agecare.elder_pairing")
@@ -224,6 +224,7 @@ async def revoke_elder_sessions(db: AsyncSession, user_id: UUID, now: datetime) 
     ).values(revoked_at=now))
     await db.execute(delete(PushSubscription).where(PushSubscription.user_id == user_id))
     await db.execute(delete(DeviceToken).where(DeviceToken.user_id == user_id))
+    await db.execute(delete(ReminderSyncCredential).where(ReminderSyncCredential.user_id == user_id))
 
 
 async def _enforce_creation_limits(db: AsyncSession, patient_id: UUID, user_id: UUID) -> None:

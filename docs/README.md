@@ -17,6 +17,10 @@
 - [Consultas entre familias y cuidadores en la API](../app/features/marketplace.py)
 - [Asistente](modulos/asistente.md)
 - [Avisos y recordatorios](modulos/avisos.md)
+- [Alertas de tomas, incidentes y relevo](modulos/alertas-y-relevo.md)
+- [Alertas de signos vitales y caídas simuladas](modulos/alertas-vitales-caidas.md)
+- [Semáforo diario: fórmula completa y límites](modulos/semaforo.md)
+- [Reseñas y calificaciones de cuidadoras](modulos/resenas-cuidadoras.md)
 - [Noticias](news_gemini.md)
 - [Integración con Spike](spike.md)
 

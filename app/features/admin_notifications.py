@@ -1,11 +1,12 @@
 """Receive server-to-server support notices. No network calls in the transaction."""
 import asyncio
+import logging
 from datetime import datetime
 from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, TypeAdapter, ValidationError, field_validator,
 )
@@ -15,10 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.exceptions import AppError, not_found
+from app.core.exceptions import AppError
 from app.core.rate_limit import check_rate_limit
+from app.features.push import notify_user
+from app.models.moderation import ModerationRemoval
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+log = logging.getLogger(__name__)
 
 
 class TicketNotice(BaseModel):
@@ -50,7 +54,21 @@ class TicketResolved(TicketNotice):
     csat_survey_id: UUID
 
 
-notice_adapter = TypeAdapter(Annotated[TicketReply | TicketResolved, Field(discriminator="type")])
+class ModerationDecision(BaseModel):
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+    type: Literal["moderation.decision"]
+    moderation_item_id: UUID
+    item_type: Literal["review", "caregiver_profile", "photo", "chat_message"]
+    source_entity_id: UUID
+    author_user_id: UUID | None = None
+    decision: str = Field(min_length=1)
+    action: Literal["remove", "keep"]
+    reason_code: str | None = None
+    decided_at: AwareDatetime
+
+
+notice_adapter = TypeAdapter(Annotated[
+    TicketReply | TicketResolved | ModerationDecision, Field(discriminator="type")])
 
 
 async def read_notice(request: Request):
@@ -78,13 +96,33 @@ async def read_notice(request: Request):
     return key.strip(), notice
 
 
+async def apply_decision(db, notice):
+    # Se oculta sin borrar: una decisión posterior de mantener lo restaura.
+    row = await db.get(ModerationRemoval, (notice.item_type, notice.source_entity_id))
+    if notice.action == "keep":
+        if row is not None:
+            await db.delete(row)
+        return
+    if row is None:
+        row = ModerationRemoval(item_type=notice.item_type, item_id=notice.source_entity_id)
+        db.add(row)
+    row.moderation_item_id = notice.moderation_item_id
+    row.decided_at = notice.decided_at
+
+
 async def store_notice(db, key, notice):
+    """Devuelve «created», «duplicate» o «ignored»."""
     receipt = await db.execute(text("""
         INSERT INTO admin_notification_receipts (idempotency_key) VALUES (:key)
         ON CONFLICT (idempotency_key) DO NOTHING RETURNING idempotency_key
     """), {"key": key})
     if receipt.scalar_one_or_none() is None:
-        return False
+        return "duplicate"
+
+    if isinstance(notice, ModerationDecision):
+        await apply_decision(db, notice)
+        await db.commit()
+        return "created"
 
     params = dict(id=notice.ticket_id, owner=notice.user_id, number=notice.ticket_number)
     if isinstance(notice, TicketReply):
@@ -100,18 +138,28 @@ async def store_notice(db, key, notice):
         WHERE id=:id AND user_id=:owner RETURNING id
     """), params)
     if updated.scalar_one_or_none() is None:
-        raise not_found()
+        # La consola reintenta todo lo posterior a un aviso sin 2xx: un ticket que
+        # la app no tiene (o de otra cuenta) se descarta sin aplicarlo.
+        await db.rollback()
+        log.warning("Console notice for an unknown ticket was ignored")
+        return "ignored"
     await db.commit()
-    return True
+    return "created"
 
 
 @router.post("/notifications")
-async def receive_notice(response: Response, delivery=Depends(read_notice), db: AsyncSession = Depends(get_db)):
+async def receive_notice(response: Response, background: BackgroundTasks, delivery=Depends(read_notice),
+                         db: AsyncSession = Depends(get_db)):
     try:
         async with asyncio.timeout(4):
-            created = await store_notice(db, *delivery)
+            outcome = await store_notice(db, *delivery)
     except (TimeoutError, SQLAlchemyError):
         # Avoid logging bound SQL parameters (including private support text).
         raise AppError(503, "RECEIVER_UNAVAILABLE", "Vuelve a intentar el envío.") from None
-    response.status_code = 201 if created else 200
-    return {"created": created}
+    notice = delivery[1]
+    if outcome == "created" and isinstance(notice, TicketNotice):
+        background.add_task(notify_user, notice.user_id)  # Aviso genérico, sin el texto.
+    response.status_code = 201 if outcome == "created" else 200
+    if outcome == "ignored":
+        return {"created": False, "ignored": True}
+    return {"created": outcome == "created"}

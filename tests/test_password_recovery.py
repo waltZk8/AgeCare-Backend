@@ -20,7 +20,7 @@ from app.models.password_reset import PasswordResetCode
 from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 from app.models.product import PushSubscription, RefreshSession
-from app.models.mobile_notices import DeviceToken
+from app.models.mobile_notices import DeviceToken, ReminderSyncCredential
 from app.models.user import User
 
 
@@ -34,7 +34,7 @@ class PasswordRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(_hits.clear)
         engine = create_async_engine("sqlite+aiosqlite://", hide_parameters=True)
         self.addAsyncCleanup(engine.dispose)
-        tables = [model.__table__ for model in (User, Patient, PatientMember, RefreshSession, PushSubscription, DeviceToken, PasswordResetCode)]
+        tables = [model.__table__ for model in (User, Patient, PatientMember, RefreshSession, PushSubscription, DeviceToken, ReminderSyncCredential, PasswordResetCode)]
         async with engine.begin() as conn:
             with (patch.object(Patient.__table__.c.conditions, "type", JSON()),
                   patch.object(Patient.__table__.c.extra, "type", JSON())):
@@ -101,7 +101,11 @@ class PasswordRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.client.cookies.clear()
             login = await self.post("login", email=self.email, password=self.old)
             self.assertEqual(login.status_code, 200)
-            sessions.append(login.json())
+            session = login.json()
+            issued = await self.client.post("/api/v1/reminder-sync/credential",
+                headers={"Authorization": "Bearer " + session["access_token"]})
+            self.assertEqual(issued.status_code, 200)
+            sessions.append({**session, "sync": issued.json()["token"]})
         await self.request()
         token = self.token()
         async with self.sessions() as db:
@@ -113,6 +117,9 @@ class PasswordRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.reset(token)).status_code, 204)
         for session in sessions:
             self.assertEqual((await self.post("refresh", refresh_token=session["refresh_token"])).status_code, 401)
+            self.assertEqual((await self.client.post("/api/v1/reminder-sync/calendar",
+                headers={"Authorization": "Bearer " + session["sync"]},
+                json={"circles": [{"id": str(self.user.id)}]})).status_code, 401)
         for access in [s["access_token"] for s in sessions] + [create_access_token(self.user.id)]:
             response = await self.client.get("/api/v1/users/me", headers={"Authorization": "Bearer " + access})
             self.assertEqual(response.status_code, 401)

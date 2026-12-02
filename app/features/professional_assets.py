@@ -19,7 +19,7 @@ from app.models.enums import RoleType
 from app.models.marketplace import CaregiverListing
 from app.models.product import ProfessionalAsset
 from app.models.shared_care import PhotoStorageLock
-from app.features.marketplace import market_user, confirmed
+from app.features.marketplace import market_user, confirmed, family_visible
 from app.features.shared_care import normalize_photo, photo_workers
 
 router=APIRouter(prefix='/marketplace', tags=['professional-assets'])
@@ -128,7 +128,7 @@ async def shared_asset(caregiver_id:UUID,kind:Literal['avatar','certificate'],re
         raise forbidden()
     if kind=='certificate':
         confirmed(user)
-    exists=await db.scalar(select(CaregiverListing.user_id).join(User,User.id==CaregiverListing.user_id).join(ProfessionalAsset,ProfessionalAsset.user_id==User.id).where(User.id==caregiver_id,User.email_verified.is_(True),User.profile_role==RoleType.CAREGIVER,CaregiverListing.published.is_(True),ProfessionalAsset.kind==kind,ProfessionalAsset.share_with_families.is_(True)))
+    exists=await db.scalar(select(CaregiverListing.user_id).join(User,User.id==CaregiverListing.user_id).join(ProfessionalAsset,ProfessionalAsset.user_id==User.id).where(User.id==caregiver_id,User.email_verified.is_(True),User.profile_role==RoleType.CAREGIVER,CaregiverListing.published.is_(True),ProfessionalAsset.kind==kind,ProfessionalAsset.share_with_families.is_(True),*await family_visible(db,CaregiverListing.user_id)))
     if exists is None:
         raise not_found()
     return await read_asset(db,caregiver_id,kind,response)

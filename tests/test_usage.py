@@ -1,9 +1,11 @@
 """Pruebas HTTP de /usage/events: deduplicación, sesión y rechazo sin autenticación."""
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
+from console_delivery_fixtures import DeliveryAwareTransport
 from sqlalchemy import JSON, event, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
@@ -46,7 +48,13 @@ class UsageEventsTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
             await connection.execute(text(RAW_TABLES))
+        from console_delivery_fixtures import delivery_columns
+        async with self.engine.begin() as connection:
+            await delivery_columns(connection)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        delivery_session_patch = patch("app.core.database.AsyncSessionLocal", self.sessions)
+        delivery_session_patch.start()
+        self.addCleanup(delivery_session_patch.stop)
 
         async def database():
             async with self.sessions() as db:
@@ -54,7 +62,7 @@ class UsageEventsTests(unittest.IsolatedAsyncioTestCase):
 
         app.dependency_overrides[get_db] = database
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            transport=DeliveryAwareTransport(app=app), base_url="http://testserver"
         )
         self.session_id = uuid4()
         async with self.sessions() as db:
@@ -109,7 +117,11 @@ class UsageEventsTests(unittest.IsolatedAsyncioTestCase):
                                             headers=self.auth_header(self.session_id))
         self.assertEqual(result.status_code, 204)
         self.assertEqual(len(sent), 3)
-        for wire, event, feature in zip(sent, events, ("home_traffic_light", "checkin", "premium_reports")):
+        # La entrega reclama por event_id (orden fijo de bloqueo): el orden de envío no importa.
+        by_id = {wire["event_id"]: wire for wire in sent}
+        self.assertEqual(len(by_id), 3)
+        for event, feature in zip(events, ("home_traffic_light", "checkin", "premium_reports")):
+            wire = by_id[event["event_id"]]
             self.assertIsNotNone(datetime.fromisoformat(wire.pop("occurred_at")).utcoffset())
             self.assertEqual(wire, dict(event_id=event["event_id"], feature_key=feature, platform="ios",
                                         app_version="1.0", user_id=str(self.user.id), app_role="family",

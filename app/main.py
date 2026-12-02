@@ -21,6 +21,7 @@ from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
 from app.integrations.console_client import configured
 from app.integrations.console_sync import run_periodically
+from app.integrations.console_delivery import stop_deliveries
 from app.integrations.news_ingest import run_news_periodically
 
 logging.basicConfig(level=logging.INFO)
@@ -34,6 +35,9 @@ async def lifespan(app: FastAPI):
 
     get_sender()
     tasks = []
+    if settings.dose_alerts_enabled:
+        from app.jobs.dose_alerts import run_periodically as run_dose_alerts
+        tasks.append(asyncio.create_task(run_dose_alerts()))
     if configured():
         tasks.append(asyncio.create_task(run_periodically()))
     if settings.news_ingest_enabled:
@@ -46,6 +50,7 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        await stop_deliveries()
 
 
 app = FastAPI(

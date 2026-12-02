@@ -4,12 +4,16 @@ import hashlib, json
 from datetime import date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
+from app.features.push import notify_agenda_changed
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select, func
+from sqlalchemy import and_, or_, select, func
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.database import get_db
+from app.core.capabilities import MEDICATION_REMINDER_ROLES
 from app.core.rate_limit import simple_rate_limit
 from app.core.exceptions import AppError, forbidden, not_found
 from app.features.circle_router import member
@@ -131,13 +135,27 @@ async def lock_patient(db, patient_id):
     return row
 
 
-async def generate_doses(db, plan, now=None, cutoff=None):
-    """Materializa 14 días; ejecutar diariamente con el job ensure_horizon.
-    Rechaza horarios DST ambiguos: ninguna toma se mueve silenciosamente.
-    """
+def plan_instants(plan, start, end, *, skip_dst=False, reverse=False):
+    days = range((end - start).days + 1)
+    for offset in reversed(days) if reverse else days:
+        day = start + timedelta(days=offset)
+        if day.weekday() not in plan.days_of_week:
+            continue
+        for value in reversed(plan.times) if reverse else plan.times:
+            try:
+                yield local_instant(day, time.fromisoformat(value))
+            except ValueError as error:
+                if not skip_dst:
+                    raise AppError(422, "MEDICATION_DST", str(error)) from None
+
+
+async def generate_doses(db, plan, now=None, cutoff=None, *, extend=False):
+    """Materializa los horarios vigentes. Una extensión nunca repone el pasado."""
     now = now or datetime.now(UTC)
     today = now.astimezone(SANTIAGO).date()
     start = max(today, plan.start_date)
+    if extend:
+        start = max(start, cutoff.astimezone(SANTIAGO).date())
     end = min(today + timedelta(days=13), plan.end_date or date(2100, 12, 31))
     if plan.discontinued_at is not None or start > end:
         return
@@ -158,31 +176,71 @@ async def generate_doses(db, plan, now=None, cutoff=None):
     same_revision = {
         utc(d.scheduled_at) for d in existing if d.plan_version == plan.version
     }
-    day = start
-    while day <= end:
-        if day.weekday() in plan.days_of_week:
-            for value in plan.times:
-                try:
-                    instant = local_instant(day, time.fromisoformat(value))
-                except ValueError as e:
-                    raise AppError(422, "MEDICATION_DST", str(e)) from None
-                if (
-                    (cutoff is None or instant >= cutoff)
-                    and instant not in occupied
-                    and instant not in same_revision
-                ):
-                    db.add(
-                        ScheduledDose(
-                            patient_id=plan.patient_id,
-                            medication_id=plan.id,
-                            plan_version=plan.version,
-                            name=plan.name,
-                            dose=plan.dose,
-                            instructions=plan.instructions,
-                            scheduled_at=instant,
-                        )
-                    )
-        day += timedelta(days=1)
+    rows = [
+        dict(patient_id=plan.patient_id, medication_id=plan.id,
+             plan_version=plan.version, name=plan.name, dose=plan.dose,
+             instructions=plan.instructions, scheduled_at=instant)
+        for instant in plan_instants(plan, start, end, skip_dst=extend)
+        if (cutoff is None or instant >= cutoff)
+        and instant not in occupied and instant not in same_revision
+    ]
+    if extend and rows:
+        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else postgres_insert
+        await db.execute(
+            insert(ScheduledDose).on_conflict_do_nothing(
+                index_elements=["medication_id", "plan_version", "scheduled_at"]
+            ),
+            rows,
+        )
+    elif rows:
+        db.add_all(ScheduledDose(**row) for row in rows)
+
+
+async def missing_horizon(db, patient_id, now):
+    """Busca el último horario materializado por versión sin recorrer todas las tomas."""
+    today = now.astimezone(SANTIAGO).date()
+    end = today + timedelta(days=13)
+    latest = (
+        select(ScheduledDose.medication_id, ScheduledDose.plan_version,
+               func.max(ScheduledDose.scheduled_at).label("last"))
+        .where(ScheduledDose.patient_id == patient_id, ScheduledDose.scheduled_at >= now)
+        .group_by(ScheduledDose.medication_id, ScheduledDose.plan_version)
+        .subquery()
+    )
+    rows = await db.execute(
+        select(Medication, latest.c.last)
+        .outerjoin(latest, and_(latest.c.medication_id == Medication.id,
+                                latest.c.plan_version == Medication.version))
+        .where(Medication.patient_id == patient_id, Medication.discontinued_at.is_(None),
+               Medication.start_date <= end,
+               or_(Medication.end_date.is_(None), Medication.end_date >= today))
+        .execution_options(populate_existing=True)
+    )
+    result = []
+    for plan, last in rows:
+        latest_expected = next(plan_instants(
+            plan, max(today, plan.start_date), min(end, plan.end_date or end),
+            skip_dst=True, reverse=True,
+        ), None)
+        if latest_expected is not None and latest_expected >= now and (
+            last is None or utc(last) < latest_expected
+        ):
+            result.append((plan, max(now, utc(last) + timedelta(microseconds=1)) if last else now))
+    return result
+
+
+async def extend_patient_horizon(db, patient_id, now=None):
+    now = now or datetime.now(UTC)
+    if not await missing_horizon(db, patient_id, now):
+        return
+    patient = await lock_patient(db, patient_id)
+    if patient.archived_at is not None:
+        raise forbidden("La ficha está archivada o ya no está disponible.")
+    # Plan edits, suspensions and dose logging take the same patient lock.
+    # A second reader sees the committed frontier before generating a tail.
+    for plan, cutoff in await missing_horizon(db, patient_id, now):
+        await generate_doses(db, plan, now, cutoff, extend=True)
+    await db.commit()
 
 
 async def ensure_horizon(db, now=None):
@@ -191,28 +249,18 @@ async def ensure_horizon(db, now=None):
     ids = list(
         await db.scalars(
             select(Medication.patient_id)
-            .where(Medication.discontinued_at.is_(None))
+            .join(Patient, Patient.id == Medication.patient_id)
+            .where(Medication.discontinued_at.is_(None), Patient.archived_at.is_(None))
             .distinct()
         )
     )
     issues = []
     for pid in ids:
         try:
-            async with db.begin_nested():
-                p = await lock_patient(db, pid)
-                if p.archived_at is not None:
-                    continue
-                plans = await db.scalars(
-                    select(Medication).where(
-                        Medication.patient_id == pid,
-                        Medication.discontinued_at.is_(None),
-                    )
-                )
-                for plan in plans:
-                    await generate_doses(db, plan, now)
+            await extend_patient_horizon(db, pid, now)
         except AppError as error:
+            await db.rollback()
             issues.append({"patient_id": str(pid), "code": error.code})
-    await db.commit()
     return issues
 
 
@@ -240,6 +288,7 @@ async def plans(
         "has_more": len(rows) > 20,
         "can_edit": membership.role in EDITORS,
         "can_record_doses": membership.role == RoleType.CAREGIVER,
+        "can_receive_medication_reminders": membership.role in MEDICATION_REMINDER_ROLES,
         "timezone": "America/Santiago",
         "schedule_horizon_days": 14,
         "native_reminders_ready": False,
@@ -255,6 +304,7 @@ async def plans(
 async def create(
     patient_id: UUID,
     payload: CreatePlan,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -298,6 +348,7 @@ async def create(
     await db.flush()
     await generate_doses(db, row)
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id, medications=True)
     return plan_dto(row)
 
 
@@ -309,6 +360,7 @@ async def edit(
     patient_id: UUID,
     medication_id: UUID,
     payload: EditPlan,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -345,6 +397,7 @@ async def edit(
     await db.flush()
     await generate_doses(db, row, now, cutoff=now)
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id, medications=True)
     return plan_dto(row)
 
 
@@ -353,6 +406,7 @@ async def discontinue(
     patient_id: UUID,
     medication_id: UUID,
     payload: VersionInput,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -385,6 +439,7 @@ async def discontinue(
         d.status = "cancelled"
         d.version += 1
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, patient_id, medications=True)
     return plan_dto(row)
 
 
@@ -398,7 +453,11 @@ async def doses(
     user: User = Depends(get_current_user),
 ):
     membership = await member(db, patient_id, user)
-    day = on or datetime.now(UTC).astimezone(SANTIAGO).date()
+    now = datetime.now(UTC)
+    today = now.astimezone(SANTIAGO).date()
+    day = on or today
+    if today <= day <= today + timedelta(days=13):
+        await extend_patient_horizon(db, patient_id, now)
     start = datetime.combine(day, time.min, tzinfo=SANTIAGO).astimezone(UTC)
     end = datetime.combine(
         day + timedelta(days=1), time.min, tzinfo=SANTIAGO
@@ -425,7 +484,36 @@ async def doses(
         "timezone": "America/Santiago",
         "native_reminders_ready": False,
         "can_record_doses": membership.role == RoleType.CAREGIVER,
+        "can_receive_medication_reminders": membership.role in MEDICATION_REMINDER_ROLES,
     }
+
+
+@router.get("/doses/{dose_id}")
+async def dose_reminder_detail(
+    dose_id: UUID,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    row = await db.get(ScheduledDose, dose_id)
+    if row is None:
+        raise not_found()
+    membership = await member(db, row.patient_id, user)
+    if membership.role not in MEDICATION_REMINDER_ROLES:
+        raise forbidden()
+    plan = await db.get(Medication, row.medication_id)
+    if plan is None:
+        raise not_found()
+    if row.status in ("taken", "omitted"):
+        reminder_status = "recorded"
+    elif plan.discontinued_at is not None:
+        reminder_status = "suspended"
+    elif row.status == "cancelled":
+        reminder_status = "cancelled"
+    else:
+        reminder_status = "pending"
+    response.headers["Cache-Control"] = "private, no-store"
+    return {**dose_dto(row, membership), "can_log": False, "reminder_status": reminder_status}
 
 
 @router.post(
@@ -435,6 +523,7 @@ async def doses(
 async def log_dose(
     dose_id: UUID,
     payload: DoseLog,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -474,4 +563,5 @@ async def log_dose(
     row.logged_at = datetime.now(UTC)
     row.version += 1
     await db.commit()
+    background_tasks.add_task(notify_agenda_changed, row.patient_id, medications=True)
     return dose_dto(row, membership)

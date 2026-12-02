@@ -21,6 +21,7 @@ from app.models.patient_member import PatientMember
 from app.models.user import User
 from app.models.patient import Patient
 from app.core.capabilities import require_capability, capabilities
+from app.features.moderation_removals import visible
 from app.features.invitation_delivery import send_invitation
 from app.features.push import notify_members, notify_user
 
@@ -54,6 +55,13 @@ class AcceptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(min_length=12, max_length=128)
     expected_patient_id: UUID | None = None
+
+@router.get('/patients/{patient_id}/caregiver-contacts')
+async def caregiver_contacts(patient_id: UUID,response: Response,db: AsyncSession=Depends(get_db),user: User=Depends(get_current_user)):
+    await member(db,patient_id,user)
+    response.headers['Cache-Control']='private, no-store'
+    rows=await db.execute(select(User.full_name,User.phone).join(PatientMember,PatientMember.user_id==User.id).where(PatientMember.patient_id==patient_id,PatientMember.role==RoleType.CAREGIVER,User.phone.is_not(None)).order_by(User.full_name))
+    return {'items':[{'name':name,'phone':phone} for name,phone in rows if phone and phone.strip()]}
 
 @router.get("/patients/{patient_id}/members")
 async def members(patient_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
@@ -265,7 +273,7 @@ async def decline_invitation(invitation_id: UUID, db: AsyncSession = Depends(get
 @router.get("/patients/{patient_id}/messages")
 async def messages(patient_id: UUID, page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
-    rows = await db.execute(select(CircleMessage,User.full_name,CircleAttachment).join(User,User.id == CircleMessage.author_id).outerjoin(CircleAttachment,CircleAttachment.message_id==CircleMessage.id).where(CircleMessage.patient_id == patient_id).order_by(CircleMessage.created_at.desc(),CircleMessage.id.desc()).offset((page-1)*page_size).limit(page_size))
+    rows = await db.execute(select(CircleMessage,User.full_name,CircleAttachment).join(User,User.id == CircleMessage.author_id).outerjoin(CircleAttachment,CircleAttachment.message_id==CircleMessage.id).where(CircleMessage.patient_id == patient_id,visible('chat_message',CircleMessage.id)).order_by(CircleMessage.created_at.desc(),CircleMessage.id.desc()).offset((page-1)*page_size).limit(page_size))
     return {"items":[{"message_id":message.id,"author":name,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id,"attachment":{'kind':attachment.kind,'size_bytes':attachment.size_bytes,'duration_ms':attachment.duration_ms,'can_view':attachment.kind!='image' or 'photos.read' in capabilities(membership)} if attachment else None} for message,name,attachment in reversed(rows.all())],"page":page,'can_send':'chat.write' in capabilities(membership)}
 
 @router.post("/patients/{patient_id}/messages",status_code=201,dependencies=[Depends(simple_rate_limit(max_requests=30,window_seconds=60))])

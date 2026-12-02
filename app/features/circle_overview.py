@@ -91,7 +91,7 @@ async def overview(
     controls = await _read_section(
         db,
         select(CareControl.control_date, CareControl.notes)
-        .where(CareControl.patient_id == patient_id, CareControl.control_date >= today)
+        .where(CareControl.patient_id == patient_id, CareControl.kind == 'control', CareControl.control_date >= today)
         .order_by(CareControl.control_date, CareControl.id)
         .limit(1),
         "controles", unavailable,

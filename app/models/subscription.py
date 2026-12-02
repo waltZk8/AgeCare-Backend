@@ -1,9 +1,9 @@
 """Suscripciones de las cuentas.
 
-La app todavía no cobra con Flow, así que nada escribe en esta tabla. Existe
-para que la consola pueda leer plan, estado, fechas y resultado del último
-cobro por la vista app_reportes.admin_suscripciones. Cuando exista el cobro,
-el servidor escribirá aquí.
+La app no cobra. La función interna de administración de L6 registra aquí
+el plan de cuidadora sin escribir resultados de cobro. La consola puede leer
+plan, estado, fechas y resultado del último cobro por la vista existente
+app_reportes.admin_suscripciones; los campos de cobro se conservan sin alteración.
 """
 from datetime import datetime
 from uuid import UUID, uuid4

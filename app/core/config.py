@@ -34,6 +34,10 @@ class Settings(WearableSimulatorSettings):
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"  # development | staging | production
     debug: bool = False
+    dose_alerts_enabled: bool = True
+    clinical_alerts_enabled: bool = True
+    dose_alert_tolerance_minutes: int = Field(default=60, ge=0, le=525600)
+    dose_alert_poll_seconds: int = Field(default=60, ge=10, le=3600)
     support_bridge_key: SecretStr = SecretStr("")
     console_integration_enabled: bool = False
     console_sync_interval_seconds: int = Field(default=300, ge=60)

@@ -19,7 +19,7 @@ from app.features.auth.schemas import AccountPassword
 from app.features.email_confirmation import post_transactional_email
 from app.models.password_reset import PasswordResetCode
 from app.models.product import PushSubscription, RefreshSession
-from app.models.mobile_notices import DeviceToken
+from app.models.mobile_notices import DeviceToken, ReminderSyncCredential
 from app.models.user import User
 
 router = APIRouter(prefix="/password")
@@ -147,5 +147,6 @@ async def reset(payload: ResetRequest, db: AsyncSession = Depends(get_db)):
                      RefreshSession.revoked_at.is_(None)).values(revoked_at=now))
     await db.execute(delete(PushSubscription).where(PushSubscription.user_id == user.id))
     await db.execute(delete(DeviceToken).where(DeviceToken.user_id == user.id))
+    await db.execute(delete(ReminderSyncCredential).where(ReminderSyncCredential.user_id == user.id))
     await db.commit()
     return Response(status_code=204)

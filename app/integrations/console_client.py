@@ -10,6 +10,13 @@ from app.core.config import get_settings
 log = logging.getLogger(__name__)
 
 
+class ConsoleResult(dict):
+    """Compatible dictionary with transport status kept outside the wire body."""
+    def __init__(self, body, status):
+        super().__init__(body)
+        self.http_status = status
+
+
 def configured():
     settings = get_settings()
     if not settings.console_integration_enabled:
@@ -50,17 +57,20 @@ class ConsoleClient:
                         body = response.json()
                         if method == "GET":
                             return body if isinstance(body, (dict, list)) else None
-                        return body if isinstance(body, dict) else None
+                        return ConsoleResult(body, response.status_code) if isinstance(body, dict) else None
                     # The remote error envelope may contain personal information.
                     # Never copy its message, details or request identifiers to logs.
                     log.warning("Console rejected delivery (HTTP %d)", response.status_code)
                     if method == "GET":
                         return None
-                    envelope = response.json()
+                    try:
+                        envelope = response.json()
+                    except ValueError:
+                        envelope = {}
                     error = envelope.get("error") if isinstance(envelope, dict) else None
                     if isinstance(error, dict) and isinstance(error.get("code"), str):
-                        return {"error": {"code": error["code"]}}
-                    return None
+                        return ConsoleResult({"error": {"code": error["code"]}}, response.status_code)
+                    return ConsoleResult({"error": {"code": "REMOTE_ERROR"}}, response.status_code)
         except Exception:
             log.warning("Console delivery failed")
         return None
