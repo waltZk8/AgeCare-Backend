@@ -14,6 +14,7 @@ La cadena es `clinical_log_20261205` → `console_retry_20261206` → `dose_aler
 |---|---|---|
 | `DOSE_ALERTS_ENABLED` | `true` | Inicia la detección y el despacho durante el ciclo de vida de FastAPI |
 | `DOSE_ALERT_TOLERANCE_MINUTES` | `60` | Tolerancia de 0 a 525600 minutos |
+| `DOSE_ALERT_MAX_AGE_HOURS` | `24` | Antigüedad máxima (1 a 8760 horas) de una toma pendiente para generar alerta; las más antiguas se ignoran, así un servidor que estuvo apagado no avisa por dosis de días atrás |
 | `DOSE_ALERT_POLL_SECONDS` | `60` | Intervalo de cada bucle, de 10 a 3600 segundos |
 
 Detección y push corren en bucles separados para que un proveedor lento no retrase el próximo escaneo. Cada escaneo procesa hasta 200 tomas antiguas; una acumulación mayor necesita varios ciclos. No existe garantía de aviso instantáneo: influyen el intervalo, la carga, el proceso activo y el proveedor de notificaciones.

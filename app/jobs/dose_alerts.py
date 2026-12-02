@@ -24,11 +24,14 @@ async def detect_due(*, sessions=None, now=None):
     if now.tzinfo is None:
         raise ValueError('An aware timestamp is required')
     now = now.astimezone(timezone.utc)
-    cutoff = now - timedelta(minutes=get_settings().dose_alert_tolerance_minutes)
+    settings = get_settings()
+    cutoff = now - timedelta(minutes=settings.dose_alert_tolerance_minutes)
+    oldest = now - timedelta(hours=settings.dose_alert_max_age_hours)
     created = 0
     async with sessions() as db:
         rows = list(await db.scalars(select(ScheduledDose).join(Patient, Patient.id == ScheduledDose.patient_id).where(
             Patient.archived_at.is_(None), ScheduledDose.status == 'pending', ScheduledDose.scheduled_at <= cutoff,
+            ScheduledDose.scheduled_at >= oldest,
             ~exists(select(DoseAlert.id).where(DoseAlert.dose_id == ScheduledDose.id)))
             .order_by(ScheduledDose.scheduled_at, ScheduledDose.id).limit(200)
             .with_for_update(of=ScheduledDose, skip_locked=True)))
