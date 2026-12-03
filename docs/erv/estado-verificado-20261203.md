@@ -99,26 +99,31 @@ Rótulos que se mantienen: la caída y los signos del reloj son una **simulació
 
 ## 6. Evaluación económica ex-ante (ERV)
 
-Planilla con fórmulas: [`AgeCare_ERV_exante.xlsx`](AgeCare_ERV_exante.xlsx) (hojas Supuestos, Flujos, Sensibilidad y CAPEX_OPEX; celdas amarillas editables). Los montos son **supuestos exploratorios**, no resultados reales ni cotizaciones.
+Planilla con fórmulas: [`AgeCare_ERV_exante.xlsx`](AgeCare_ERV_exante.xlsx) (hojas Resumen, Caso pesimista, Caso normal, Caso optimista, Inversión y Supuestos). Horizonte de 5 años, tasa de descuento de 12 %, montos en pesos chilenos. Reemplaza la evaluación exploratoria del 05/11/2026 que figura en `estado-verificado-20261105.md`. Los montos son **supuestos del equipo**, salvo los precios del plan premium, confirmados por el cliente. No son cotizaciones ni resultados reales.
 
-| Concepto | Valor |
-|---|---|
-| CAPEX supuesto | $6.000.000 (300 h × $20.000) |
-| OPEX supuesto | $2.400.000 al año ($200.000/mes, sin cotizar) |
-| Precios propuestos (sin cobro activo) | $2.990/mes y $29.900/año; 50 % mensual |
-| Horizonte y tasa | 3 años, 12 % |
-| Aporte anual neto por familia | $26.652 (neto de IVA y comisión hipotética de 3 %) |
+**CAPEX (inversión inicial): $27.801.125**
 
-| Familias estables desde el año 1 | VAN (3 años, 12 %) | Observación |
-|---:|---:|---|
-| 80 | −$6.643.315 | Flujo anual negativo; sin TIR |
-| 91 | −$5.939.167 | Equilibrio operativo (flujo anual ≥ 0) |
-| 184 | $14.089 | VAN mínimo no negativo |
-| 200 (base) | $1.038.305 | TIR 21,83 %; B/C 1,088; payback simple 2,05 años (24,6 meses) |
-| 350 | $10.640.330 | Flujo anual $6.928.184 |
+| Ítem | Monto |
+|---|---:|
+| Desarrollo (app, refuerzo de la app, servidor y base de datos, web de administración, QA; 2,5 meses) | $19.250.000 |
+| Equipos y dispositivos de prueba | $1.500.000 |
+| Asesoría legal en datos de salud | $1.500.000 |
+| Marketing de lanzamiento | $3.000.000 |
+| Cuenta de desarrollador de Google Play (USD 25) | $23.750 |
+| Subtotal | $25.273.750 |
+| Imprevistos (10 %) | $2.527.375 |
 
-Con el escenario base, el VAN es positivo, la TIR supera el 12 % y el B/C supera 1,0. Es una condición ex-ante: depende de alcanzar unas 184 familias estables. Excluye impuesto a la renta, costo de adquisición, deserción, adopción gradual, inflación y capital de trabajo. Las horas de CAPEX son el supuesto del documento original y deben reemplazarse por las horas registradas del equipo. Validar IVA y comisión con un contador antes de cobrar. Fuente tributaria citada en el registro del 05/11/2026.
+**OPEX anual: $21.694.050 de costos fijos** (mantención $900.000/mes, soporte del panel $400.000/mes, marketing continuo $300.000/mes, infraestructura $150.000/mes, otros servicios $50.000/mes y cuenta de Apple por USD 99 al año) **más $500 al mes por suscriptor** de costo variable (nube, IA y avisos). A esto se suman la comisión de las tiendas (15 %), el impuesto de primera categoría (25 %, con arrastre de pérdidas) y la amortización lineal del desarrollo en 5 años.
 
+**Ingresos:** plan premium a $2.990 al mes o $29.900 al año; se supone que 30 % de los suscriptores elige el plan anual.
+
+| Escenario | Suscriptores premium año 1 / año 5 | VAN (12 %) | TIR | Período de recuperación |
+|---|---:|---:|---:|---|
+| Pesimista | 350 / 1.750 | −$25.583.060 | −9,7 % | No se recupera en 5 años |
+| **Normal** | 500 / 2.500 | **$3.672.556** | **14,8 %** | **4,04 años** |
+| Optimista | 650 / 3.250 | $30.069.957 | 33,2 % | 3,18 años |
+
+El escenario normal tiene VAN positivo y TIR sobre la tasa de descuento, y el optimista es claramente rentable. El pesimista no recupera la inversión. **El resultado depende de alcanzar cientos de suscriptores premium desde el primer año**, cifra que es un supuesto del equipo sin estudio de mercado. El modelo no incluye deserción de suscriptores, inflación ni capital de trabajo, y los sueldos de desarrollo son supuestos. Los VAN de la planilla se calcularon con la fórmula `=B25+NPV(tasa; flujos)` y coinciden con un recálculo independiente.
 **Hypercare propuesto tras la entrega del 10/12/2026:** primera semana con revisión diaria de errores del servidor y del reenvío a la consola; segunda a cuarta semana con revisión semanal; canal de reporte con número de prueba, marca y modelo del teléfono; corrección de fallos críticos con aprobación previa; registro de cada cambio publicado.
 
 ## 7. Límites que deben conservarse en la presentación
