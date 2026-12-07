@@ -180,7 +180,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
 
         async with self.sessions() as db:
             self.users = {}
-            for name, role in (("owner", RoleType.FAMILY), ("family", RoleType.FAMILY), ("doctor", RoleType.DOCTOR)):
+            for name, role in (("owner", RoleType.FAMILY), ("family", RoleType.FAMILY), ("doctor", RoleType.DOCTOR), ("elder", RoleType.ELDER)):
                 user = User(
                     id=uuid4(), full_name="Cuenta ficticia",
                     email=f"{uuid4().hex}@example.test", password_hash="fixture-only",
@@ -237,7 +237,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             "providers": ["garmin"], "unit": self.sample_unit,
         })
 
-    def headers(self, user="owner"):
+    def headers(self, user="elder"):
         return {"Authorization": "Bearer " + create_access_token(self.users[user].id)}
 
     def payload(self, provider_user_id, event_type="record_change", **overrides):
@@ -317,12 +317,25 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             ("POST", ""), ("POST", "/consent"), ("DELETE", "/consent"),
             ("GET", "/status"), ("POST", "/spike-session"), ("POST", "/spike-connection"),
         ]:
-            for path, user in ((other, "owner"), (self.path, "family"), (self.path, "doctor")):
+            for path, user in ((other, "elder"), (self.path, "owner"), (self.path, "family"), (self.path, "doctor")):
                 response = await self.client.request(method, path + suffix, headers=self.headers(user))
                 self.assertEqual(response.status_code, 403, response.text)
             response = await self.client.request(method, self.path + suffix)
             self.assertEqual(response.status_code, 401, response.text)
         self.assertEqual(self.outbound, [])
+
+    async def test_removing_the_elder_closes_consent_and_stops_readings(self):
+        row = await self.begin()
+        route = f"/api/v1/patients/{self.patient.id}/members/elder"
+        removed = await self.client.delete(route, headers=self.headers("owner"))
+        self.assertEqual(removed.status_code, 204, removed.text)
+        async with self.sessions() as db:
+            consent = await db.get(HealthConsent, row.consent_id)
+            connection = await db.get(WearableConnection, row.id)
+            self.assertIsNotNone(consent.revoked_at)
+            self.assertEqual(connection.status, "revoked")
+        self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
+        self.assertEqual((await self.counts())[1], 0)
 
     async def test_signature_invalid_or_absent_or_secret_unconfigured(self):
         raw = b"[]"
@@ -391,7 +404,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             saved = await db.scalar(select(VitalReading).where(
                 VitalReading.patient_id == self.patient.id, VitalReading.source == "wearable",
             ))
-            self.assertEqual((saved.provider, saved.author_id), ("spike", self.users["owner"].id))
+            self.assertEqual((saved.provider, saved.author_id), ("spike", self.users["elder"].id))
         status = await self.client.get(self.path + "/status", headers=self.headers())
         self.assertEqual(status.json()["status"], "active")
         self.assertIsNotNone(status.json()["last_sync_at"])

@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.file_crypto import EncryptedText
 from app.models.enums import SexType
 from app.models.mixins import TimestampMixin
 
@@ -55,10 +56,10 @@ class Patient(TimestampMixin, Base):
     # Postgres -- más simple de consultar/mostrar que JSONB para una lista
     # plana de texto, y es el tipo nativo pensado para esto.
     conditions: Mapped[list[str]] = mapped_column(
-        ARRAY(String(120)), nullable=False, default=list, server_default="{}"
+        ARRAY(EncryptedText), nullable=False, default=list, server_default="{}"
     )
 
-    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notes: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
 
     # Zona horaria del paciente (IANA, ej. "America/Santiago"). No la pidió
     # explícitamente el enunciado de este hito, pero SÍ es parte del modelo

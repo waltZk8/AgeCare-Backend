@@ -60,7 +60,8 @@ class ConnectedTests(unittest.TestCase):
             rows.first.return_value = None
             self.db.execute.return_value = rows
             self.db.scalar = AsyncMock(return_value=None)
+            self.db.add, self.db.flush, self.db.commit = MagicMock(), AsyncMock(), AsyncMock()
             r=self.client.post(f'/api/v1/patients/{self.patient.id}/assistant/messages',json={'text':'Explica brevemente la información disponible'})
             self.assertEqual(r.status_code,200);self.assertTrue(r.json()['sources'])
             context=provider.await_args.args[0];self.assertIn('rutina_registrada', context)
-            self.assertEqual(self.patient.full_name,context['ficha']['nombre']);self.assertNotIn(self.user.email,str(context))
+            self.assertNotIn(self.patient.full_name,str(context));self.assertNotIn(self.user.email,str(context))

@@ -292,6 +292,7 @@ class ConsoleContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await visible(), ([str(self.message_id)], 200, True))
 
     async def test_rejected_message_is_not_used_by_the_assistant(self):
+        from app.core.capabilities import capabilities
         from app.features.assistant_context import circle_context
 
         async def mood():
@@ -299,7 +300,8 @@ class ConsoleContractTests(unittest.IsolatedAsyncioTestCase):
                 member = await db.scalar(select(PatientMember).where(
                     PatientMember.user_id == self.users["family"].id))
                 patient = await db.get(Patient, self.patient_id)
-                data = await circle_context(db, patient, member, datetime.now(timezone.utc))
+                data, _ = await circle_context(
+                    db, patient, member, datetime.now(timezone.utc), set(capabilities(member)))
                 return "animo_compartido" in data
 
         self.assertTrue(await mood())

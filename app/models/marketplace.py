@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, CheckConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
+from app.core.file_crypto import EncryptedText
 
 
 class CaregiverListing(Base):
@@ -42,6 +43,6 @@ class InquiryMessage(Base):
     inquiry_id: Mapped[UUID] = mapped_column(ForeignKey('care_inquiries.id', ondelete='CASCADE'), index=True)
     author_id: Mapped[UUID] = mapped_column(ForeignKey('users.id'))
     client_id: Mapped[UUID] = mapped_column()
-    text: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(EncryptedText)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint('author_id', 'client_id', name='uq_inquiry_message_retry'),)

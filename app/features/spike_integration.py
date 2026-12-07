@@ -30,8 +30,9 @@ from app.models.user import User
 from app.models.vital import VitalReading
 
 SCOPE = "wearable_vitals"
-# Pendiente de decisión de la empresa. Cada rol admitido indica si exige propiedad.
-WEARABLE_ACCESS = {RoleType.FAMILY: True}
+# La persona mayor lleva el reloj y consiente por sí misma.
+# Cada rol admitido indica si además exige ser titular de la ficha.
+WEARABLE_ACCESS = {RoleType.ELDER: False}
 PATH = "/patients/{patient_id}/wearable"
 
 

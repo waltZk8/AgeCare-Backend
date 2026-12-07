@@ -15,6 +15,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
+from app.core.file_crypto import EncryptedText
 
 
 class Medication(Base):
@@ -26,9 +27,9 @@ class Medication(Base):
     author_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
     client_id: Mapped[UUID] = mapped_column()
     request_hash: Mapped[str] = mapped_column(String(64))
-    name: Mapped[str] = mapped_column(String(120))
-    dose: Mapped[str] = mapped_column(String(120))
-    instructions: Mapped[str] = mapped_column(Text, default="")
+    name: Mapped[str] = mapped_column(EncryptedText)
+    dose: Mapped[str] = mapped_column(EncryptedText)
+    instructions: Mapped[str] = mapped_column(EncryptedText, default="")
     times: Mapped[list] = mapped_column(JSON)
     days_of_week: Mapped[list] = mapped_column(JSON)
     start_date: Mapped[date] = mapped_column(Date)
@@ -53,9 +54,9 @@ class ScheduledDose(Base):
     )
     medication_id: Mapped[UUID] = mapped_column(ForeignKey("medications.id"))
     plan_version: Mapped[int] = mapped_column(Integer)
-    name: Mapped[str] = mapped_column(String(120))
-    dose: Mapped[str] = mapped_column(String(120))
-    instructions: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(EncryptedText)
+    dose: Mapped[str] = mapped_column(EncryptedText)
+    instructions: Mapped[str] = mapped_column(EncryptedText)
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     version: Mapped[int] = mapped_column(Integer, default=1)
@@ -65,7 +66,7 @@ class ScheduledDose(Base):
     logged_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    reason: Mapped[str] = mapped_column(String(500), default="")
+    reason: Mapped[str] = mapped_column(EncryptedText, default="")
     __table_args__ = (
         UniqueConstraint(
             "medication_id", "plan_version", "scheduled_at", name="uq_scheduled_dose"

@@ -22,7 +22,7 @@ class PhotoReactionMigrationTests(unittest.TestCase):
         engine.dispose()
     def test_postgres_head_and_sql(self):
         out=StringIO();cfg=Config(output_buffer=out);cfg.set_main_option('script_location',str(shared.ROOT/'alembic'))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(),['caregiver_plan_20261213'])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(),['assistant_20261215'])
         settings=get_settings().model_copy(update={'database_url':'postgresql+asyncpg://fixture:fixture@localhost:1/offline','database_ssl':False})
         with patch('app.core.config.get_settings',return_value=settings):
             command.upgrade(cfg,'caregiver_reviews_20261211:photo_reactions_20261212',sql=True)

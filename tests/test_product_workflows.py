@@ -461,7 +461,10 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(response.json()['answer_kind'],'model')
         context=provider.await_args.args[0]
-        self.assertEqual(context['ficha']['nombre'],'Persona a')
+        # Los nombres de la ficha y del círculo no salen hacia el proveedor.
+        self.assertNotIn('nombre',context['ficha'])
+        for name in ('Persona a','Cuenta a','Cuenta doctor'):
+            self.assertNotIn(name,str(context))
         self.assertEqual(context['ficha']['edad'],self.today.year-1950-((self.today.month,self.today.day)<(1,1)))
         self.assertEqual([member['rol'] for member in context['miembros']].count('family'),1)
         serialized=str(context)

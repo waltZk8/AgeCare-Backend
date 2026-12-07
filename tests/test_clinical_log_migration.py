@@ -14,7 +14,7 @@ class ClinicalLogMigrationTests(unittest.TestCase):
         config = Config(output_buffer=output)
         config.set_main_option('script_location',str(Path(__file__).resolve().parents[1]/'alembic'))
         scripts = ScriptDirectory.from_config(config)
-        self.assertEqual(scripts.get_heads(),['caregiver_plan_20261213'])
+        self.assertEqual(scripts.get_heads(),['assistant_20261215'])
         settings=get_settings().model_copy(update={'database_url':'postgresql+asyncpg://localhost:1/offline_schema','database_ssl':False})
         with patch('app.core.config.get_settings',return_value=settings):
             command.upgrade(config,'photo_categories_20261204:clinical_log_20261205',sql=True)

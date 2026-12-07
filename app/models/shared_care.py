@@ -1,9 +1,10 @@
 """Controles por fecha y galería privada del círculo."""
 from datetime import date, datetime
 from uuid import UUID, uuid4
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
+from app.core.file_crypto import EncryptedBytes, EncryptedText
 
 
 class CareControl(Base):
@@ -16,7 +17,7 @@ class CareControl(Base):
     edited_by_id: Mapped[UUID | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     control_date: Mapped[date] = mapped_column(Date)
-    notes: Mapped[str] = mapped_column(Text)
+    notes: Mapped[str] = mapped_column(EncryptedText)
     version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -33,7 +34,7 @@ class CirclePhoto(Base):
     caption: Mapped[str] = mapped_column(String(200))
     category: Mapped[str] = mapped_column(String(16), default='general', server_default='general')
     control_id: Mapped[UUID | None] = mapped_column(ForeignKey('care_controls.id', ondelete='SET NULL'), nullable=True)
-    image: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    image: Mapped[bytes] = mapped_column(EncryptedBytes, deferred=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -55,5 +56,5 @@ class ControlAttachment(Base):
     media_type: Mapped[str] = mapped_column(String(100))
     byte_size: Mapped[int] = mapped_column(Integer)
     source_hash: Mapped[str] = mapped_column(String(64))
-    content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    content: Mapped[bytes] = mapped_column(EncryptedBytes, deferred=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

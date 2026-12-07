@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.core.file_crypto import parse_key
 from app.core.middleware import RequestIDMiddleware
 from app.features.email_confirmation import log_email_configuration
 from app.integrations.console_client import configured
@@ -66,7 +67,12 @@ app = FastAPI(
     # quedan disponibles para probar los endpoints desde el navegador.
     docs_url="/docs" if settings.environment != "production" else None,
     redoc_url="/redoc" if settings.environment != "production" else None,
+    openapi_url="/openapi.json" if settings.environment != "production" else None,
 )
+
+# Una clave de cifrado mal escrita detiene el arranque, no la primera foto.
+if settings.file_encryption_key.get_secret_value():
+    parse_key(settings.file_encryption_key.get_secret_value())
 
 # El orden importa: el middleware agregado ÚLTIMO es el que se ejecuta
 # PRIMERO sobre el request entrante. Se quiere que el request_id exista

@@ -41,3 +41,4 @@ from app.models.elder_pairing import ElderDevicePairing, ElderPairing  # noqa: F
 from app.models.console_feed import ConsoleFeedCursor, ConsoleFeedItem  # noqa: F401
 from app.models.subscription import Subscription  # noqa: F401
 from app.models.moderation import ModerationRemoval  # noqa: F401
+from app.models.assistant import AssistantConversation, AssistantMessage  # noqa: F401

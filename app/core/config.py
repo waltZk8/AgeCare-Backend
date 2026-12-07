@@ -215,6 +215,8 @@ class Settings(WearableSimulatorSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 30
+    # 32 bytes en base64. Vacía = archivos sin cifrado propio. No perderla.
+    file_encryption_key: SecretStr = SecretStr("")
 
     ai_enabled: bool = False
     ai_model: str = ""

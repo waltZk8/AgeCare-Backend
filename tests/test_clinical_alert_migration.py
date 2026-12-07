@@ -33,7 +33,7 @@ class ClinicalAlertMigrationTests(unittest.TestCase):
         output=StringIO();config=Config(output_buffer=output)
         config.set_main_option('script_location',str(shared.ROOT/'alembic'))
         script=ScriptDirectory.from_config(config)
-        self.assertEqual(script.get_heads(),['caregiver_plan_20261213'])
+        self.assertEqual(script.get_heads(),['assistant_20261215'])
         self.assertEqual(script.get_revision('vital_alerts_20261209').down_revision,'care_notes_20261208')
         settings=get_settings().model_copy(update={'database_url':'postgresql+asyncpg://fixture:fixture@localhost:1/offline','database_ssl':False})
         with patch('app.core.config.get_settings',return_value=settings):

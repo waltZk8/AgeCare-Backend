@@ -44,7 +44,7 @@ class WellbeingTests(unittest.IsolatedAsyncioTestCase):
         self.now=datetime(2026,11,5,15,tzinfo=timezone.utc)
         self.enterContext(patch('app.features.wellbeing.now_utc',return_value=self.now))
         async with self.engine.begin() as c:
-            await c.execute(text(migrations.migration('20261210_daily_wellbeing.py').VIEW_SQL))
+            await c.execute(text(migrations.migration('20261214_sensitive_text.py').VIEW_SQL))
     async def get(self,role='family',path=None):
         return await self.client.get((path or self.path)+'/wellbeing',headers=self.headers(role))
     async def mood(self,value,at=None,role='elder'):

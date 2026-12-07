@@ -15,11 +15,13 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: agecare
-      POSTGRES_PASSWORD: agecare
+      # Defina AGECARE_LOCAL_DB_PASSWORD antes de levantarlo y use el mismo
+      # valor en DATABASE_URL. Un volumen ya creado conserva su clave anterior.
+      POSTGRES_PASSWORD: "${AGECARE_LOCAL_DB_PASSWORD:?Defina AGECARE_LOCAL_DB_PASSWORD}"
       POSTGRES_DB: agecare
     ports:
-      # host:contenedor -- coincide con DATABASE_URL de .env.example
-      - "5432:5432"
+      # Solo accesible desde este computador.
+      - "127.0.0.1:5432:5432"
     volumes:
       - agecare_pgdata:/var/lib/postgresql/data
     healthcheck:

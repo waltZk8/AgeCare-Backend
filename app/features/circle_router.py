@@ -89,6 +89,11 @@ async def remove_elder(
     now = datetime.now(timezone.utc)
     await revoke_elder_sessions(db, target.user_id, now)
     await cancel_active_pairing(db, patient_id, now)
+    # Sin la persona mayor nadie podría revocar su consentimiento del reloj.
+    from app.features.spike_integration import close_consent, open_consent  # evita import circular
+    consent = await open_consent(db, patient_id)
+    if consent is not None:
+        await close_consent(db, consent)
     await db.execute(delete(PatientMember).where(PatientMember.id == target.id))
     await db.commit()
     return Response(status_code=204)
@@ -274,7 +279,7 @@ async def decline_invitation(invitation_id: UUID, db: AsyncSession = Depends(get
 async def messages(patient_id: UUID, page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
     rows = await db.execute(select(CircleMessage,User.full_name,CircleAttachment).join(User,User.id == CircleMessage.author_id).outerjoin(CircleAttachment,CircleAttachment.message_id==CircleMessage.id).where(CircleMessage.patient_id == patient_id,visible('chat_message',CircleMessage.id)).order_by(CircleMessage.created_at.desc(),CircleMessage.id.desc()).offset((page-1)*page_size).limit(page_size))
-    return {"items":[{"message_id":message.id,"author":name,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id,"attachment":{'kind':attachment.kind,'size_bytes':attachment.size_bytes,'duration_ms':attachment.duration_ms,'can_view':attachment.kind!='image' or 'photos.read' in capabilities(membership)} if attachment else None} for message,name,attachment in reversed(rows.all())],"page":page,'can_send':'chat.write' in capabilities(membership)}
+    return {"items":[{"message_id":message.id,"author":'Asistente AgeCare' if message.is_assistant else name,"is_assistant":message.is_assistant,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id and not message.is_assistant,"attachment":{'kind':attachment.kind,'size_bytes':attachment.size_bytes,'duration_ms':attachment.duration_ms,'can_view':attachment.kind!='image' or 'photos.read' in capabilities(membership)} if attachment else None} for message,name,attachment in reversed(rows.all())],"page":page,'can_send':'chat.write' in capabilities(membership)}
 
 @router.post("/patients/{patient_id}/messages",status_code=201,dependencies=[Depends(simple_rate_limit(max_requests=30,window_seconds=60))])
 async def send(patient_id: UUID,payload: MessageRequest,background_tasks:BackgroundTasks,db: AsyncSession = Depends(get_db),user: User = Depends(get_current_user)):
@@ -291,4 +296,8 @@ async def send(patient_id: UUID,payload: MessageRequest,background_tasks:Backgro
     await db.commit()
     await db.refresh(message)
     background_tasks.add_task(notify_members,patient_id,user.id,'chat.read')
+    # Importación diferida: el asistente usa módulos que importan este router.
+    from app.features.assistant_router import MENTION, reply_in_chat
+    if MENTION.search(payload.text):
+        background_tasks.add_task(reply_in_chat,db.bind,patient_id,user.id,payload.text)
     return {"message_id":message.id,"created_at":message.created_at}

@@ -6,6 +6,7 @@ Corresponde a `lib/features/auth/` del frontend: implementa registro y login.
 Incluye refresh rotatorio y logout revocable. Recuperación de contraseña mediante correo verificado.
 """
 import logging
+from hashlib import sha256
 from uuid import UUID
 from types import SimpleNamespace
 from fastapi import APIRouter, Depends, status, Request, Response
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
-from app.core.rate_limit import simple_rate_limit
+from app.core.rate_limit import check_rate_limit, simple_rate_limit
 from app.features.auth.schemas import LoginRequest, LoginResponse, RegisterRequest, RegisterResponse
 from app.features.auth.service import login_user, register_user
 from app.features.email_confirmation import issue_confirmation
@@ -52,6 +53,9 @@ async def login(
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> LoginResponse:
+    # El límite por IP se puede esquivar cambiando de dirección; este es por cuenta.
+    account = sha256(str(payload.email).strip().lower().encode()).hexdigest()
+    check_rate_limit(("login-account", account), 10, 600)
     user, access_token, refresh_token = await login_user(db, payload, request_origin(request))
     await supersede_previous(db,request)
     set_cookie(response, refresh_token)
