@@ -324,6 +324,7 @@ async def decline_invitation(invitation_id: UUID, db: AsyncSession = Depends(get
 @router.get("/patients/{patient_id}/messages")
 async def messages(patient_id: UUID, page: int = Query(1,ge=1), page_size: int = Query(30,ge=1,le=100), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
+    require_capability(membership, 'chat.read')
     rows = await db.execute(select(CircleMessage,User.full_name,CircleAttachment).join(User,User.id == CircleMessage.author_id).outerjoin(CircleAttachment,CircleAttachment.message_id==CircleMessage.id).where(CircleMessage.patient_id == patient_id,visible('chat_message',CircleMessage.id)).order_by(CircleMessage.created_at.desc(),CircleMessage.id.desc()).offset((page-1)*page_size).limit(page_size))
     return {"items":[{"message_id":message.id,"author":'Asistente AgeCare' if message.is_assistant else name,"is_assistant":message.is_assistant,"author_role":message.author_role.value,"text":message.text,"created_at":message.created_at,"is_mine":message.author_id == user.id and not message.is_assistant,"attachment":{'kind':attachment.kind,'size_bytes':attachment.size_bytes,'duration_ms':attachment.duration_ms,'can_view':attachment.kind!='image' or 'photos.read' in capabilities(membership)} if attachment else None} for message,name,attachment in reversed(rows.all())],"page":page,'can_send':'chat.write' in capabilities(membership)}
 

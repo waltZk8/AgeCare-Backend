@@ -87,14 +87,14 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         listed=await self.client.get('/api/v1/patients',headers=self.headers('b'))
         self.assertTrue(all(r['patient_id']!=str(self.patients['a'].id) for r in listed.json()['items']))
 
-    async def test_doctor_cannot_read_photos_or_change_routine_or_send_chat(self):
+    async def test_doctor_cannot_read_photos_or_change_routine_or_access_chat(self):
         activity=await self.activity()
         for route in ('/photos','/activities'):
             self.assertEqual((await self.client.get(self.path+route,headers=self.headers('doctor'))).status_code,403)
         result=await self.client.patch(self.path+'/activities/'+activity['activity_id']+'/status',headers=self.headers('doctor'),json={'status':'done','version':1})
         self.assertEqual(result.status_code,403)
         self.assertEqual((await self.client.post(self.path+'/messages',headers=self.headers('doctor'),json={'text':'No autorizado'})).status_code,403)
-        self.assertEqual((await self.client.get(self.path+'/messages',headers=self.headers('doctor'))).status_code,200)
+        self.assertEqual((await self.client.get(self.path+'/messages',headers=self.headers('doctor'))).status_code,403)
 
     async def test_three_activities_are_shared_with_elder_and_caregiver_and_keep_status(self):
         rows=[await self.activity('Actividad '+str(i),clock) for i,clock in enumerate(('09:00','12:30','14:00'))]
@@ -362,6 +362,29 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(good.status_code,200)
         self.assertEqual((await self.client.post('/api/v1/invitations/preview',headers=self.headers('newcaregiver'),json={'token':token})).status_code,400)
 
+    async def test_doctor_is_excluded_from_chat_inbox_reads_and_push(self):
+        from app.features.push import notify_members
+
+        message = await self.client.post(self.path + '/messages', headers=self.headers('a'),
+                                         json={'text': 'Aviso ficticio'})
+        self.assertEqual(message.status_code, 201)
+        key = 'chat:' + message.json()['message_id']
+        for who, visible in [('caregiver', True), ('doctor', False)]:
+            inbox = await self.client.get('/api/v1/notifications', headers=self.headers(who))
+            self.assertEqual(inbox.status_code, 200)
+            self.assertEqual(any(row['key'] == key for row in inbox.json()['items']), visible)
+            read = await self.client.post('/api/v1/notifications/read', headers=self.headers(who),
+                                          json={'key': key})
+            self.assertEqual(read.status_code, 200 if visible else 404)
+        denied_report = await self.client.post('/api/v1/moderation/reports', headers=self.headers('doctor'),
+            json={'content_type': 'chat_message', 'content_ref': message.json()['message_id'], 'reason': 'QA'})
+        self.assertEqual(denied_report.status_code, 404)
+        with patch('app.features.push.AsyncSessionLocal', self.sessions),              patch('app.features.push.get_sender', return_value=object()),              patch('app.features.push.deliver_mobile', new_callable=AsyncMock) as delivery,              patch('app.features.push._notify_web', new_callable=AsyncMock):
+            await notify_members(self.patients['a'].id, self.users['a'].id, 'chat.read')
+            self.assertNotIn(self.users['doctor'].id, delivery.await_args.args[1])
+            await notify_members(self.patients['a'].id, None, 'dose_alerts.read')
+            self.assertIn(self.users['doctor'].id, delivery.await_args.args[1])
+
     async def test_chat_images_private_idempotent_and_not_visible_to_doctor(self):
         output=io.BytesIO();Image.new('RGB',(24,24),'blue').save(output,format='PNG')
         body={'kind':'image','media_type':'image/png','content_base64':base64.b64encode(output.getvalue()).decode(),'text':'Foto ficticia 🙂','client_id':str(uuid4())}
@@ -373,7 +396,7 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
             read=await self.client.get(self.path+'/messages/attachments/'+message,headers=self.headers(who));self.assertEqual(read.status_code,200);self.assertEqual(read.json()['media_type'],'image/jpeg');self.assertIn('no-store',read.headers['cache-control'])
         for who in ('b','doctor'):
             self.assertEqual((await self.client.get(self.path+'/messages/attachments/'+message,headers=self.headers(who))).status_code,403)
-        history=(await self.client.get(self.path+'/messages',headers=self.headers('doctor'))).json();self.assertFalse(history['items'][0]['attachment']['can_view'])
+        history=await self.client.get(self.path+'/messages',headers=self.headers('doctor'));self.assertEqual(history.status_code,403)
         invalid=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'client_id':str(uuid4()),'content_base64':base64.b64encode(b'not an image').decode()});self.assertEqual(invalid.status_code,422)
         text={'text':'Hola 🙂','client_id':str(uuid4())}
         first=await self.client.post(self.path+'/messages',headers=self.headers('a'),json=text);replay=await self.client.post(self.path+'/messages',headers=self.headers('a'),json=text);self.assertEqual(first.json()['message_id'],replay.json()['message_id'])
@@ -386,7 +409,8 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         body={'kind':'audio','media_type':'audio/wav','content_base64':base64.b64encode(output.getvalue()).decode(),'client_id':str(uuid4())}
         result=await self.client.post(self.path+'/messages/attachments',headers=self.headers('elder'),json=body)
         self.assertEqual(result.status_code,201,result.text);mid=result.json()['message_id']
-        audio=await self.client.get(self.path+'/messages/attachments/'+mid,headers=self.headers('doctor'));self.assertEqual(audio.status_code,200);self.assertEqual(audio.json()['media_type'],'audio/mpeg')
+        denied=await self.client.get(self.path+'/messages/attachments/'+mid,headers=self.headers('doctor'));self.assertEqual(denied.status_code,403)
+        audio=await self.client.get(self.path+'/messages/attachments/'+mid,headers=self.headers('caregiver'));self.assertEqual(audio.status_code,200);self.assertEqual(audio.json()['media_type'],'audio/mpeg')
         import av
         with av.open(io.BytesIO(base64.b64decode(audio.json()['content_base64']))) as decoded:self.assertEqual(len(decoded.streams.audio),1)
         broken=await self.client.post(self.path+'/messages/attachments',headers=self.headers('a'),json={**body,'client_id':str(uuid4()),'content_base64':base64.b64encode(b'fake audio').decode()});self.assertEqual(broken.status_code,422)

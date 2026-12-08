@@ -31,7 +31,7 @@ from app.models.vital import VitalReading
 AREA_CAPABILITY = {
     'profile': 'profile.read', 'controls': 'controls.read', 'documents': 'controls.read',
     'observations': 'care_notes.read', 'alerts': 'dose_alerts.read', 'routine': 'routine.read',
-    'mood': 'chat.read',
+    'mood': 'mood.read',
 }
 
 # Lo que pueden ver todos los perfiles: límite de las respuestas en el chat común.

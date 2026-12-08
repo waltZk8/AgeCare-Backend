@@ -485,7 +485,9 @@ class ConsoleContractTests(unittest.IsolatedAsyncioTestCase):
         def legal(*documents):
             self.pages = {"legal/current": {"items": [dict(
                 doc_type=kind, version_id=str(uuid4()), semver=version, effective_date="2026-11-01",
-                requires_reacceptance=again, content_md=f"# {kind} {version}")
+                requires_reacceptance=again, content_md=f"# {kind} {version}\n"
+                "Este documento explica el uso de la cuenta y los datos del círculo. Solo pueden "
+                "consultarlos quienes tienen un permiso vigente. Para ejercer tus derechos usa Soporte.")
                 for kind, version, again in documents]}}
             return sync_once(self.feed_client(), self.sessions)
 
@@ -510,8 +512,13 @@ class ConsoleContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await current())["requires_acceptance"])
         await legal(("terms", "2.0.0", True), ("privacy", "1.0.0", True))
         self.assertTrue((await current())["requires_acceptance"])
+        self.pages = {"legal/current": {"items": [dict(
+            doc_type="terms", version_id=str(uuid4()), semver="2.1", effective_date="2026-11-01",
+            requires_reacceptance=True, content_md="Contenido de demostración")]}}
+        await sync_once(self.feed_client(), self.sessions)
+        self.assertTrue(all(doc["version"].startswith("agecare-app-") for doc in (await current())["documents"]))
         self.settings.console_integration_enabled = False
-        self.assertFalse((await current())["configured"])
+        self.assertTrue((await current())["configured"])
 
 
 class ConsoleContractMigrationTests(unittest.TestCase):

@@ -366,6 +366,8 @@ async def reply_in_chat(bind, patient_id, user_id, text):
             user = await db.get(User, user_id)
             patient = await get_patient_for_member(db, patient_id, user)
             membership = membership_of(patient, user)
+            if 'chat.write' not in capabilities(membership):
+                return
             question = ' '.join(MENTION.sub(' ', text).split())
             if not question:
                 answer = 'Escribe tu pregunta después de @asistente.'

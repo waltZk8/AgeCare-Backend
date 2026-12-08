@@ -2,10 +2,11 @@
 
 from asyncio import timeout
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import BackgroundTasks, APIRouter, Depends, Request, Response
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -272,7 +273,7 @@ def as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient, now: datetime):
+async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient, now: datetime, *, new_alerts=None):
     if event.action == "ignore":
         return "ignored"
     connection = await connection_for_event(db, event)
@@ -311,9 +312,14 @@ async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient
             )
             for sample in samples[start:start + 500]
         ]
-        await db.execute(insert(VitalReading.__table__).values(rows).on_conflict_do_nothing(
+        from app.features.clinical_alerts import alert_for_reading
+        inserted = await db.execute(insert(VitalReading.__table__).values(rows).on_conflict_do_nothing(
             index_elements=["patient_id", "type", "measured_at", "source"],
-        ))
+        ).returning(VitalReading.id, VitalReading.patient_id, VitalReading.type,
+                    VitalReading.value, VitalReading.source))
+        for row in inserted.mappings():
+            if await alert_for_reading(db, SimpleNamespace(**row)) and new_alerts is not None:
+                new_alerts.add(row["patient_id"])
     if samples:
         connection.last_sync_at = now
     return "processed" if samples else "ignored"
@@ -321,11 +327,13 @@ async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient
 
 @router.post("/integrations/spike/webhook", dependencies=[Depends(simple_rate_limit(120, 60))])
 async def webhook(
+    tasks: BackgroundTasks,
     events: list[Notification] = Depends(verified_events),
     settings: Settings = Depends(provider_enabled),
     db: AsyncSession = Depends(get_db),
 ):
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    new_alerts = set()
     try:
         async with timeout(20), httpx.AsyncClient(trust_env=False, timeout=5) as http:
             client = SpikeClient(settings, http)
@@ -338,7 +346,7 @@ async def webhook(
                     ).on_conflict_do_nothing(index_elements=["event_id"]).returning(ProviderEvent.id)
                 )
                 if event_id is not None:
-                    state = await apply_event(db, event, client, now)
+                    state = await apply_event(db, event, client, now, new_alerts=new_alerts)
                     await db.execute(update(ProviderEvent).where(
                         ProviderEvent.id == event_id,
                     ).values(status=state))
@@ -346,4 +354,7 @@ async def webhook(
     except (TimeoutError, SQLAlchemyError):
         # La excepción original puede incluir parámetros SQL con valores de salud.
         raise AppError(503, "PROVIDER_INGEST_UNAVAILABLE", "La recepción del webhook no está disponible.") from None
+    if new_alerts:
+        from app.jobs.dose_alerts import dispatch_pending
+        tasks.add_task(dispatch_pending)
     return {"received": True}

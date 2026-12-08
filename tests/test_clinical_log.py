@@ -128,6 +128,44 @@ class ClinicalLogTests(unittest.IsolatedAsyncioTestCase):
             result=await self.attach(record,raw,name)
             self.assertEqual(result.status_code,422,(name,result.text))
 
+    async def test_documents_are_grouped_and_request_retries_keep_one_record(self):
+        request = str(uuid4())
+        url = self.path + '/controls'
+        body = {'control_date': '2026-12-08', 'notes': 'Examen QA', 'kind': 'exam'}
+        for _ in range(2):
+            result = await self.client.post(url, json=body, headers=self.headers('doctor'),
+                                            params={'document_request_id': request})
+            self.assertEqual(result.status_code, 201, result.text)
+            self.assertEqual(result.json()['control_id'], request)
+        upload_id = uuid4()
+        padded = pdf() + b'\x00\x00\r\n' * 50
+        first = await self.attach(request, padded, role='doctor', client=upload_id)
+        self.assertEqual(first.status_code, 201, first.text)
+        repeat = await self.attach(request, padded, role='doctor', client=upload_id)
+        self.assertEqual(repeat.json()['attachment_id'], first.json()['attachment_id'])
+        feed = await self.client.get(url, headers=self.headers('caregiver'), params={'documents': True})
+        self.assertEqual(feed.status_code, 200, feed.text)
+        items = feed.json()['items']
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['attachments'][0]['attachment_id'], first.json()['attachment_id'])
+        self.assertFalse(items[0]['can_edit'])
+        for role in ('elder', 'outsider'):
+            denied = await self.client.get(url, headers=self.headers(role), params={'documents': True})
+            self.assertEqual(denied.status_code, 403)
+
+    async def test_pdf_trailing_window_does_not_allow_scripts(self):
+        record = (await self.create()).json()['control_id']
+        bad = await self.attach(record, pdf() + b'x' * 1024)
+        self.assertEqual(bad.status_code, 422)
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.add_js('void 0')
+        out = io.BytesIO()
+        writer.write(out)
+        active = await self.attach(record, out.getvalue() + b'padding')
+        self.assertEqual(active.status_code, 422)
+        self.assertEqual(active.json()['error']['code'], 'CLINICAL_PDF_ACTIVE')
+
     async def test_d2_valid_docx_and_recoded_image(self):
         record=(await self.create()).json()['control_id']
         a=await self.attach(record,docx(),'nota.docx')

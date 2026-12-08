@@ -409,6 +409,32 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.json()["status"], "active")
         self.assertIsNotNone(status.json()["last_sync_at"])
 
+    async def test_spike_outside_threshold_reaches_doctor_once(self):
+        from unittest.mock import AsyncMock
+        from app.features.spike_client import Sample
+        from app.models.dose_alert import DoseAlert
+
+        row = await self.begin()
+        event = self.payload(row.provider_user_id)
+        measured = datetime.now(timezone.utc)
+        sample = Sample(kind='heart_rate', unit='bpm', value=210, measured_at=measured)
+        with patch.object(SpikeClient, 'samples', new=AsyncMock(return_value=[sample])),              patch('app.jobs.dose_alerts.dispatch_pending', new_callable=AsyncMock) as notify:
+            self.assertEqual((await self.webhook(event)).status_code, 200)
+            self.assertEqual((await self.webhook(event | {'event_id': uuid4().hex})).status_code, 200)
+        notify.assert_awaited_once()
+        path = self.path.removesuffix('/wearable') + '/vitals/latest'
+        latest = await self.client.get(path, headers=self.headers('doctor'))
+        self.assertEqual(latest.status_code, 200, latest.text)
+        self.assertEqual([(r['source'], r['out_of_range']) for r in latest.json()['items']],
+                         [('wearable', True)])
+        self.assertFalse(latest.json()['can_simulate'])
+        inbox = await self.client.get('/api/v1/notifications', headers=self.headers('doctor'))
+        self.assertEqual(inbox.status_code, 200, inbox.text)
+        self.assertTrue(any(row['view'] == 'dose_alerts' for row in inbox.json()['items']))
+        async with self.sessions() as db:
+            alerts = list(await db.scalars(select(DoseAlert).where(DoseAlert.kind == 'vital')))
+        self.assertEqual(len(alerts), 1)
+
     async def test_webhook_without_event_id_deduplicates(self):
         row = await self.begin()
         notification = self.payload(row.provider_user_id)

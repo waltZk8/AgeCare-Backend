@@ -166,6 +166,9 @@ async def latest(
     user: User = Depends(get_current_user),
 ):
     membership = await member(db, patient_id, user)
+    from app.features.clinical_alerts import outside_threshold, threshold_values
+
+    limits = await threshold_values(db, patient_id)
     items = []
     for kind in UNITS:
         row = await db.scalar(
@@ -175,7 +178,7 @@ async def latest(
             .limit(1)
         )
         if row:
-            items.append(dto(row))
+            items.append(dict(dto(row), out_of_range=outside_threshold(row.type, row.value, limits)))
     response.headers["Cache-Control"] = "private, no-store"
     return {
         "items": items,

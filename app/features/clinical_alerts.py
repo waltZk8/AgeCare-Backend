@@ -45,12 +45,18 @@ async def threshold_values(db, patient_id):
     return {key: getattr(row, key) for key in DEFAULTS} if row else dict(DEFAULTS)
 
 
+def outside_threshold(kind, value, limits):
+    prefix = {'heart_rate': 'heart', 'spo2': 'spo2'}.get(kind)
+    if prefix is None:
+        return None
+    return not limits[prefix + '_min'] <= value <= limits[prefix + '_max']
+
+
 async def alert_for_reading(db, reading):
     if not get_settings().clinical_alerts_enabled or reading.type not in ('heart_rate', 'spo2'):
         return False
     limits = await threshold_values(db, reading.patient_id)
-    prefix = 'heart' if reading.type == 'heart_rate' else 'spo2'
-    if reading.value < limits[prefix+'_min'] or reading.value > limits[prefix+'_max']:
+    if outside_threshold(reading.type, reading.value, limits):
         db.add(DoseAlert(patient_id=reading.patient_id, kind='vital', vital_id=reading.id,
                          source=reading.source))
         return True

@@ -38,8 +38,10 @@ async def feed(db,user):
         items.append({'key':key,'title':title,'view':view,'created_at':instant,'patient_context':contexts.get(patient_id)})
     ids=list(contexts)
     if ids:
-        messages=await db.scalars(select(CircleMessage).where(CircleMessage.patient_id.in_(ids),CircleMessage.author_id!=user.id,CircleMessage.created_at>=since,visible('chat_message',CircleMessage.id)).order_by(CircleMessage.created_at.desc()).limit(30))
-        for row in messages:add('chat:'+str(row.id),'Nuevo mensaje en tu círculo','chat',row.created_at,row.patient_id)
+        chat_ids = [patient.id for m, patient in memberships if 'chat.read' in capabilities(m)]
+        if chat_ids:
+            messages=await db.scalars(select(CircleMessage).where(CircleMessage.patient_id.in_(chat_ids),CircleMessage.author_id!=user.id,CircleMessage.created_at>=since,visible('chat_message',CircleMessage.id)).order_by(CircleMessage.created_at.desc()).limit(30))
+            for row in messages:add('chat:'+str(row.id),'Nuevo mensaje en tu círculo','chat',row.created_at,row.patient_id)
         control_ids=[UUID(c['patient_id']) for c in contexts.values() if c['role']!='elder']
         controls=await db.scalars(select(CareControl).where(CareControl.patient_id.in_(control_ids),CareControl.author_id!=user.id,CareControl.created_at>=since).order_by(CareControl.created_at.desc()).limit(20))
         for row in controls:add(f'control:{row.id}:{row.version}','Registro de bitácora actualizado','calendar',row.created_at,row.patient_id)

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
+from app.core.capabilities import ROLE_CAPABILITIES
 from app.core.exceptions import AppError, not_found
 from app.core.rate_limit import check_rate_limit
 from app.features.moderation_removals import visible
@@ -82,6 +83,9 @@ async def visible_target(db: AsyncSession, user: User, report: ReportInput, expo
                 CirclePhoto.category == 'clinical',
                 PatientMember.role.in_((RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER)),
             ))
+        else:
+            chat_roles = [role for role, allowed in ROLE_CAPABILITIES.items() if 'chat.read' in allowed]
+            query = query.where(PatientMember.role.in_(chat_roles))
         if export:
             query = query.join(User, User.id == model.author_id)
         snapshot_key, snapshot_column = ("caption", CirclePhoto.caption) if is_photo else ("text", CircleMessage.text)

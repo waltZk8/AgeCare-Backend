@@ -55,8 +55,10 @@ def _docx(raw):
                 or name in entries or item.flag_bits & 1 or stat.S_ISLNK(mode)
                 or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                 or item.file_size > 8*1024*1024 or item.file_size > max(1,item.compress_size)*100
-                or any(part in name for part in ('vbaproject','vba','activex','embeddings/'))):
+                ):
                 raise ValueError('unsafe zip')
+            if any(part in name for part in ('vbaproject', '/vba', '/activex/', '/embeddings/')):
+                raise AppError(422, 'CLINICAL_DOCX_ACTIVE', 'El Word contiene macros u objetos incrustados. Guarda una copia DOCX sin ese contenido.')
             total += item.file_size
             if total > 25*1024*1024:
                 raise ValueError('expanded size')
@@ -83,6 +85,15 @@ def _docx(raw):
                    node.attrib.get('Target','').lstrip('/') == 'word/document.xml' and
                    node.attrib.get('TargetMode') != 'External' for node in rels):
             raise ValueError('main relationship')
+        for filename, parts in entries.items():
+            if not filename.endswith('.rels'):
+                continue
+            for rel in _xml(parts):
+                kind = rel.attrib.get('Type', '').rsplit('/', 1)[-1].lower()
+                if kind in {'oleobject', 'package', 'attachedtemplate', 'vbaproject', 'control', 'altchunk', 'afchunk'} or (
+                    rel.attrib.get('TargetMode', '').lower() == 'external' and kind != 'hyperlink'
+                ):
+                    raise AppError(422, 'CLINICAL_DOCX_ACTIVE', 'El Word contiene objetos incrustados o referencias activas.')
         document = _xml(entries['word/document.xml'])
         if document.tag != '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document' or document.find('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}body') is None:
             raise ValueError('document root')
@@ -90,8 +101,15 @@ def _docx(raw):
 
 def _pdf(raw):
     from pypdf import PdfReader, apply_configuration
-    if not re.match(rb'%PDF-[12]\.[0-9]',raw) or not raw.rstrip().endswith(b'%%EOF'):
+    eof = raw.rfind(b'%%EOF', max(0, len(raw) - 1024))
+    if not re.match(rb'%PDF-[12]\.[0-9]', raw) or eof < 0:
         raise ValueError('pdf structure')
+    end = eof + len(b'%%EOF')
+    if raw[end:end + 2] == b'\r\n':
+        end += 2
+    elif raw[end:end + 1] in (b'\r', b'\n'):
+        end += 1
+    raw = raw[:end]
     names = re.sub(rb'#([0-9a-fA-F]{2})', lambda m: bytes([int(m[1],16)]),raw)
     if len(re.findall(rb'/Type\s*/(?:ObjStm|XRef)\b', names)) > 32:
         raise ValueError('compressed object count')
@@ -102,9 +120,42 @@ def _pdf(raw):
             array_maximum_element_count=10000, dictionary_maximum_element_count=10000,
             page_tree_maximum_entries=1000, page_tree_maximum_depth=32):
         reader = PdfReader(io.BytesIO(raw),strict=True,root_object_recovery_limit=2000)
-        if reader.is_encrypted or reader.trailer['/Root'].get('/Type') != '/Catalog' or not 1 <= len(reader.pages) <= 1000:
-            raise ValueError('encrypted or invalid pdf')
-        # No text extraction, stream interpretation, conversion, or document execution.
+        if reader.is_encrypted:
+            raise AppError(422, 'CLINICAL_PDF_ENCRYPTED', 'El PDF tiene clave. Selecciona un PDF sin cifrado.')
+        if reader.trailer['/Root'].get('/Type') != '/Catalog' or not 1 <= len(reader.pages) <= 1000:
+            raise ValueError('invalid pdf')
+        # Inspect reachable dictionaries, including compressed objects, without
+        # decoding page content. Refuse scripts, executable actions and embedded files.
+        from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
+        seen = set()
+        objects = [reader.trailer]
+        inspected = 0
+        denied_keys = {'/AA', '/JS', '/JavaScript', '/EmbeddedFiles', '/EF',
+                       '/RichMedia', '/XFA', '/Launch', '/3DD'}
+        denied_actions = {'/JavaScript', '/Launch', '/SubmitForm', '/ImportData',
+                          '/Rendition', '/GoToE', '/GoToR', '/Sound', '/Movie'}
+        while objects:
+            value = objects.pop()
+            inspected += 1
+            if inspected > 50000:
+                raise ValueError('object limit')
+            if isinstance(value, IndirectObject):
+                key = (value.idnum, value.generation)
+                if key not in seen:
+                    seen.add(key)
+                    objects.append(value.get_object())
+            elif isinstance(value, DictionaryObject):
+                opening = value.get('/OpenAction')
+                if isinstance(opening, IndirectObject):
+                    opening = opening.get_object()
+                automatic = isinstance(opening, DictionaryObject) and opening.get('/S') != '/GoTo'
+                if (automatic or denied_keys.intersection(value) or str(value.get('/S')) in denied_actions or
+                        value.get('/Subtype') == '/FileAttachment'):
+                    raise AppError(422, 'CLINICAL_PDF_ACTIVE', 'El PDF contiene acciones o archivos incrustados.')
+                objects.extend(value.values())
+            elif isinstance(value, ArrayObject):
+                objects.extend(value)
+        return raw
 
 
 def validate_file(raw, filename):
@@ -115,8 +166,7 @@ def validate_file(raw, filename):
     suffix = PurePosixPath(name).suffix.lower()
     try:
         if raw.startswith(b'%PDF-') and suffix == '.pdf':
-            _pdf(raw)
-            media, extension, content = 'application/pdf', '.pdf', raw
+            media, extension, content = 'application/pdf', '.pdf', _pdf(raw)
         elif raw.startswith(b'PK\x03\x04') and suffix == '.docx':
             _docx(raw)
             media, extension, content = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.docx', raw
@@ -131,6 +181,8 @@ def validate_file(raw, filename):
             raise ValueError('file type')
         stem = PurePosixPath(name).stem.strip(' .')[:100] or 'archivo'
         return content, stem+extension, media
+    except AppError:
+        raise
     except Exception:
         raise invalid_document() from None
 

@@ -104,13 +104,21 @@ class TermsTests(unittest.IsolatedAsyncioTestCase):
         values.update(overrides)
         return self.fake_settings(**values)
 
-    async def test_without_configuration_terms_report_not_configured(self):
+    async def test_without_configuration_requires_accepting_builtin_documents(self):
         with patch("app.features.terms.get_settings", return_value=self.fake_settings()):
             response = await self.client.get("/api/v1/terms/current", headers=self.headers())
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertFalse(body["configured"])
-        self.assertFalse(body["requires_acceptance"])
+        self.assertTrue(body["configured"])
+        self.assertTrue(body["requires_acceptance"])
+        self.assertEqual({doc["document"] for doc in body["documents"]}, {"terms", "privacy"})
+        self.assertTrue(all(doc["version"].startswith("agecare-app-") for doc in body["documents"]))
+        with patch("app.features.terms.get_settings", return_value=self.fake_settings()):
+            accepted = await self.client.post("/api/v1/terms/accept", headers=self.headers(),
+                                              json={"version": body["version"]})
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            again = await self.client.get("/api/v1/terms/current", headers=self.headers())
+            self.assertFalse(again.json()["requires_acceptance"])
 
     async def test_unauthenticated_request_is_rejected(self):
         with patch("app.features.terms.get_settings", return_value=self.configured()):

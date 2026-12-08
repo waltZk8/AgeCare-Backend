@@ -161,6 +161,18 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         await self.ask('doctor', 'Explica brevemente la información disponible')
         self.assertNotIn(self.mark('RUTINA', 'a'), str(self.provider.await_args.args[0]))
 
+    async def test_doctor_keeps_shared_mood_without_chat_text(self):
+        async with self.sessions() as session:
+            session.add(CircleMessage(patient_id=self.patients['a'].id,
+                author_id=self.users['elder'].id, author_role=RoleType.ELDER,
+                mood='bien', text='MENSAJE PRIVADO DE PRUEBA'))
+            await session.commit()
+        result = await self.ask('doctor', 'Explica brevemente la información disponible')
+        self.assertEqual(result.status_code, 200, result.text)
+        context = self.provider.await_args.args[0]
+        self.assertIn('animo_compartido', context)
+        self.assertNotIn('MENSAJE PRIVADO DE PRUEBA', str(context))
+
     async def test_guide_questions_are_answered_from_records(self):
         sleep = (await self.ask('a', '¿Cómo ha dormido esta semana?')).json()
         self.assertIn('no registra mediciones de sueño', sleep['answer'])
@@ -231,7 +243,9 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         key = uuid4()
         for _ in range(2):
             self.assertEqual((await self.post_chat('a', '@asistente resume cómo estuvo esta semana', key)).status_code, 201)
-        items = await self.chat('doctor')
+        denied = await self.client.get(self.path + '/messages', headers=self.headers('doctor'))
+        self.assertEqual(denied.status_code, 403)
+        items = await self.chat('caregiver')
         # SQLite guarda la hora al segundo: se comprueba el contenido, no el orden.
         self.assertEqual(sorted(item['is_assistant'] for item in items), [False, True])
         reply = next(item for item in items if item['is_assistant'])

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response, BackgroundTask
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import undefer
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
@@ -23,7 +24,7 @@ from app.features.circle_router import member
 from app.core.capabilities import require_capability
 from app.models.enums import RoleType
 from app.models.patient import Patient
-from app.models.shared_care import CareControl, CirclePhoto, PhotoStorageLock
+from app.models.shared_care import CareControl, CirclePhoto, ControlAttachment, PhotoStorageLock
 from app.features.moderation_removals import visible
 from app.models.user import User
 from app.models.photo_reaction import PhotoReaction
@@ -71,31 +72,77 @@ async def named_control(db, row, user, membership):
 @router.get('/controls')
 async def controls(patient_id: UUID, response: Response, page: int = Query(1, ge=1),
                    journal: bool = False, kind: Literal['control','exam','instruction','note'] | None = None,
+                   documents: bool = False,
                    db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     from sqlalchemy.orm import aliased
     membership = await member(db, patient_id, user)
     response.headers['Cache-Control'] = 'private, no-store'
     author, editor = aliased(User), aliased(User)
     query = select(CareControl, author.full_name, editor.full_name).outerjoin(author, author.id == CareControl.author_id).outerjoin(editor, editor.id == CareControl.edited_by_id).where(CareControl.patient_id == patient_id)
-    if not journal or kind:
+    if documents:
+        if membership.role == RoleType.ELDER:
+            raise forbidden()
+        query = query.where(
+            (CareControl.kind == 'exam') |
+            select(ControlAttachment.id).where(
+                ControlAttachment.control_id == CareControl.id,
+                ControlAttachment.patient_id == patient_id,
+                visible('photo', ControlAttachment.id),
+            ).exists()
+        )
+    elif not journal or kind:
         query = query.where(CareControl.kind == (kind if journal else 'control'))
     rows = list(await db.execute(query.order_by(CareControl.control_date.desc(), CareControl.created_at.desc(), CareControl.id.desc()).offset((page-1)*20).limit(21)))
-    return {'items': [control_dto(row, user=user, membership=membership, author=name, editor=edited) for row, name, edited in rows[:20]],
+    items = [control_dto(row, user=user, membership=membership, author=name, editor=edited)
+             for row, name, edited in rows[:20]]
+    if documents and items:
+        from app.features.clinical_files import metadata
+        by_record = {item['control_id']: [] for item in items}
+        files = await db.scalars(select(ControlAttachment).where(
+            ControlAttachment.control_id.in_(by_record), ControlAttachment.patient_id == patient_id,
+            visible('photo', ControlAttachment.id),
+        )
+                                 .order_by(ControlAttachment.created_at.desc(), ControlAttachment.id))
+        for attachment in files:
+            by_record[attachment.control_id].append(metadata(attachment))
+        for item in items:
+            item['attachments'] = by_record[item['control_id']]
+    return {'items': items, **({'document_request_id_supported': True} if documents else {}),
             'has_more': len(rows)>20, 'clinical_log': True,
             'can_edit': membership.role in (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.DOCTOR)}
 
 
 @router.post('/controls', status_code=201, dependencies=[Depends(simple_rate_limit(max_requests=15, window_seconds=60))])
-async def create_control(patient_id: UUID, payload: ControlInput, background_tasks:BackgroundTasks, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def create_control(patient_id: UUID, payload: ControlInput, background_tasks: BackgroundTasks,
+                         document_request_id: UUID | None = Query(None),
+                         db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     membership = await member(db, patient_id, user)
     editable(membership)
     await db.scalar(select(Patient.id).where(Patient.id == patient_id).with_for_update())
+    if document_request_id is not None:
+        if payload.kind != 'exam':
+            raise AppError(422, 'DOCUMENT_KIND_REQUIRED', 'El identificador se usa para registros de documentos.')
+        existing = await db.get(CareControl, document_request_id)
+        if existing:
+            if (existing.patient_id != patient_id or existing.author_id != user.id or
+                    existing.kind != payload.kind or existing.control_date != payload.control_date or
+                    existing.notes != payload.notes):
+                raise AppError(409, 'DOCUMENT_REQUEST_CHANGED', 'El envío corresponde a otro registro. Actualiza Documentos.')
+            return await named_control(db, existing, user, membership)
     count = await db.scalar(select(func.count()).select_from(CareControl).where(CareControl.patient_id == patient_id))
     if count >= 200:
         raise AppError(409, 'CONTROL_LIMIT', 'Este círculo alcanzó el límite de 200 controles. Elimina un registro que ya no necesites.')
     row = CareControl(patient_id=patient_id, author_id=user.id, control_date=payload.control_date, notes=payload.notes, kind=payload.kind)
+    if document_request_id is not None:
+        row.id = document_request_id
     db.add(row)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        if document_request_id is None:
+            raise
+        await db.rollback()
+        raise AppError(409, 'DOCUMENT_REQUEST_CHANGED', 'El envío corresponde a otro registro. Actualiza Documentos.') from None
     await db.refresh(row)
     if row.kind == 'control':
         background_tasks.add_task(notify_agenda_changed, patient_id)

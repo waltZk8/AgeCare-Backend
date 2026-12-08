@@ -1,11 +1,15 @@
 """Version lookup and explicit acceptance of terms.
 
 The console's published legal documents take precedence; without them the
-version configured on this server applies, as before.
+configured URL/version or bundled legal documents apply.
 """
 import hashlib
+import re
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +39,40 @@ async def console_documents(db):
     return row.payload.get("documents") or []
 
 
+def has_real_content(document):
+    content = document.get("content_md") or document.get("body") or ""
+    if not isinstance(content, str):
+        return False
+    text_content = unicodedata.normalize("NFKD", content).encode("ascii", "ignore").decode().casefold()
+    words = re.findall(r"[a-z0-9]+", text_content)
+    compact = " ".join(words)
+    return len(compact) >= 100 and not any(marker in compact for marker in (
+        "contenido de demostracion", "texto de relleno", "lorem ipsum",
+        "contenido de prueba", "pendiente de redaccion",
+    ))
+
+
+@lru_cache(maxsize=2)
+def builtin_document(kind):
+    content = (Path(__file__).with_name("legal") / f"{kind}.md").read_text(encoding="utf-8")
+    return {
+        "document": kind,
+        "version": "agecare-app-20261208-2" if kind == "privacy" else "agecare-app-20261208-1",
+        "requires_reacceptance": True, "content_md": content,
+    }
+
+
+async def effective_documents(db):
+    documents = await console_documents(db)
+    chosen = {doc["document"]: doc for doc in documents
+              if isinstance(doc, dict) and doc.get("document") in ("terms", "privacy")
+              and doc.get("version") and has_real_content(doc)}
+    settings = get_settings()
+    if not chosen and settings.terms_version and settings.terms_url is not None:
+        return []  # The existing URL + version remains authoritative here.
+    return [chosen.get(kind) or builtin_document(kind) for kind in ("terms", "privacy")]
+
+
 def document_key(document):
     return f"{document['document']}@{document['version']}"[:64]
 
@@ -56,7 +94,7 @@ async def console_terms(db, user, documents):
         earlier = [value for key, value in accepted.items() if key.startswith(document["document"] + "@")]
         if document_key(document) in accepted:
             stamps.append(accepted[document_key(document)])
-        elif earlier and not document["requires_reacceptance"]:
+        elif earlier and not document.get("requires_reacceptance", True):
             stamps.append(earlier[-1])
         else:
             pending = True
@@ -70,8 +108,9 @@ async def console_terms(db, user, documents):
 
 
 @router.get("/current")
-async def current_terms(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    documents = await console_documents(db)
+async def current_terms(response: Response, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    documents = await effective_documents(db)
     if documents:
         return await console_terms(db, user, documents)
     settings = get_settings()
@@ -88,7 +127,7 @@ async def current_terms(user: User = Depends(get_current_user), db: AsyncSession
 
 @router.post("/accept")
 async def accept_terms(payload: Acceptance, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    documents = await console_documents(db)
+    documents = await effective_documents(db)
     if documents:
         current = combined_version(documents)
         versions = [document_key(item) for item in documents]
