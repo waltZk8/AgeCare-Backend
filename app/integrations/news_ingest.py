@@ -5,6 +5,7 @@ from itertools import zip_longest
 from urllib.parse import urlsplit
 import asyncio
 import logging
+import random
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,8 @@ from app.integrations.gemini_client import classify_with_status
 from app.integrations.rss_client import fetch_feed, fetch_og_image
 
 logger = logging.getLogger(__name__)
+CANDIDATES = 15
+CANDIDATE_POOL = 45
 
 
 async def remaining(db: AsyncSession, cap: int) -> int:
@@ -60,9 +63,12 @@ async def _ingest_cycle(db: AsyncSession, settings: Settings, *, transport=None)
             seen = set(await db.scalars(text("SELECT source_url FROM news_items WHERE source_url IN :urls")
                                         .bindparams(bindparam("urls", expanding=True)), {"urls": chunk}))
             candidates.extend(by_url[url] for url in chunk if url not in seen)
-            if len(candidates) >= 15:
+            if len(candidates) >= CANDIDATE_POOL:
                 break
-    candidates = candidates[:15]
+    # Rejected articles are not stored. Sampling keeps them from taking every slot in each cycle.
+    candidates = candidates[:CANDIDATE_POOL]
+    if len(candidates) > CANDIDATES:
+        candidates = [candidates[i] for i in sorted(random.sample(range(len(candidates)), CANDIDATES))]
     if not candidates:
         return CycleResult(0)
     original_count = len(candidates)

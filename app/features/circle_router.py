@@ -65,9 +65,23 @@ async def caregiver_contacts(patient_id: UUID,response: Response,db: AsyncSessio
 
 @router.get("/patients/{patient_id}/members")
 async def members(patient_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    await member(db, patient_id, user)
-    rows = await db.execute(select(User.full_name, PatientMember.role, PatientMember.is_owner).join(PatientMember, PatientMember.user_id == User.id).where(PatientMember.patient_id == patient_id).order_by(User.full_name))
-    return {"items": [{"full_name":name,"role":role.value,"is_owner":owner} for name,role,owner in rows.all()]}
+    manager = _can_remove(await member(db, patient_id, user))
+    rows = await db.execute(select(User.full_name, PatientMember.role, PatientMember.is_owner, PatientMember.id).join(PatientMember, PatientMember.user_id == User.id).where(PatientMember.patient_id == patient_id).order_by(User.full_name))
+    # El identificador solo viaja a quien puede sacar a esa persona.
+    return {"items": [{"full_name":name,"role":role.value,"is_owner":owner} | ({"member_id":ident} if manager and not owner else {}) for name,role,owner,ident in rows.all()]}
+
+
+def _can_remove(membership: PatientMember) -> bool:
+    return membership.is_owner and membership.role == RoleType.FAMILY
+
+
+async def _close_elder_links(db: AsyncSession, patient_id: UUID, now: datetime):
+    await cancel_active_pairing(db, patient_id, now)
+    # Sin la persona mayor nadie podría revocar su consentimiento del reloj.
+    from app.features.spike_integration import close_consent, open_consent  # evita import circular
+    consent = await open_consent(db, patient_id)
+    if consent is not None:
+        await close_consent(db, consent)
 
 
 @router.delete("/patients/{patient_id}/members/elder", status_code=204)
@@ -88,14 +102,46 @@ async def remove_elder(
     await db.scalar(select(User.id).where(User.id == target.user_id).with_for_update(of=User))
     now = datetime.now(timezone.utc)
     await revoke_elder_sessions(db, target.user_id, now)
-    await cancel_active_pairing(db, patient_id, now)
-    # Sin la persona mayor nadie podría revocar su consentimiento del reloj.
-    from app.features.spike_integration import close_consent, open_consent  # evita import circular
-    consent = await open_consent(db, patient_id)
-    if consent is not None:
-        await close_consent(db, consent)
+    await _close_elder_links(db, patient_id, now)
     await db.execute(delete(PatientMember).where(PatientMember.id == target.id))
     await db.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/patients/{patient_id}/members/{member_id}", status_code=204,
+               dependencies=[Depends(simple_rate_limit(max_requests=20, window_seconds=60))])
+async def remove_member(
+    patient_id: UUID, member_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+):
+    """La familia titular saca a un integrante. Lo que registró se conserva."""
+    if not _can_remove(await member(db, patient_id, user, owner=True, lock=True)):
+        raise forbidden()
+    target = (await db.execute(select(
+        PatientMember.id, PatientMember.user_id, PatientMember.role, PatientMember.is_owner,
+        User.email, User.account_kind,
+    ).join(User, User.id == PatientMember.user_id).where(
+        PatientMember.id == member_id, PatientMember.patient_id == patient_id,
+    ))).one_or_none()
+    if target is None:
+        raise not_found()
+    if target.is_owner:
+        raise AppError(409, "OWNER_CANNOT_BE_REMOVED", "No se puede sacar a la persona responsable de la ficha.")
+    now = datetime.now(timezone.utc)
+    if target.role == RoleType.ELDER:
+        # La cuenta creada por QR solo existe para esta ficha.
+        if target.account_kind == "assisted":
+            await db.scalar(select(User.id).where(User.id == target.user_id).with_for_update(of=User))
+            await revoke_elder_sessions(db, target.user_id, now)
+        await _close_elder_links(db, patient_id, now)
+    # Una invitación pendiente no debe devolverle el acceso.
+    await db.execute(update(CircleInvitation).where(
+        CircleInvitation.patient_id == patient_id,
+        func.lower(CircleInvitation.email) == target.email.lower(),
+        CircleInvitation.accepted_at.is_(None),
+    ).values(expires_at=now))
+    await db.execute(delete(PatientMember).where(PatientMember.id == target.id))
+    await db.commit()
+    logger.info("member_removed patient_id=%s member_user_id=%s by=%s", patient_id, target.user_id, user.id)
     return Response(status_code=204)
 
 

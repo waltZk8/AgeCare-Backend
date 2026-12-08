@@ -70,6 +70,8 @@ async def classify_with_status(settings: Settings, candidates: list[dict], trans
         "mayores. Usa únicamente información presente en el título y la descripción recibidos. "
         "No inventes hechos ni añadas cifras o nombres nuevos. Puntúa positivity con un entero de 1 a 5: "
         "1 es negativa, 3 es neutra, 4 es positiva y 5 es claramente alegre sin ningún hecho negativo. "
+        "Un descubrimiento o una curiosidad de ciencia, espacio o naturaleza que despierte asombro, sin riesgos "
+        "ni alarma, merece 4 y la categoría ciencia. Explica los términos técnicos con palabras cotidianas. "
         "Elige un solo emoji para el tema concreto (tiburón 🦈, superluna 🌙, planta o comida). "
         "Si dudas, usa un emoji de la categoría. Usa hasta 160 caracteres para title_es y 300 para summary_es."
     )

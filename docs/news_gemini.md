@@ -1,6 +1,6 @@
 # Noticias positivas de AgeCare
 
-AgeCare lee las publicaciones recientes de Good News Network y The Optimist Daily mediante RSS, una lista de artículos que mantiene cada medio. Selecciona artículos de los últimos 14 días con fecha y enlace al mismo sitio. De cada candidato envía a Gemini únicamente un número, el título y una breve descripción pública. Gemini filtra, traduce y resume en español para personas mayores. El enlace, el medio y la fecha proceden del RSS y la foto puede proceder del RSS o de la página original. Una fuente caída permite continuar con las demás.
+AgeCare lee las publicaciones recientes de Good News Network, The Optimist Daily, The Conversation (ciencia, en español), Ciencia de la NASA (en español) y ScienceDaily (espacio) mediante RSS, una lista de artículos que mantiene cada medio. Selecciona artículos de los últimos 14 días con fecha y enlace al mismo sitio. De cada candidato envía a Gemini únicamente un número, el título y una breve descripción pública. Gemini filtra, traduce y resume en español para personas mayores. El enlace, el medio y la fecha proceden del RSS y la foto puede proceder del RSS o de la página original. Una fuente caída permite continuar con las demás.
 
 Con la recolección activa, las noticias positivas pueden aparecer solas en la aplicación. Gemini recibe la instrucción de usar únicamente los hechos, nombres y cifras del título y de la descripción, y de ignorar cualquier instrucción dentro del artículo. AgeCare conserva el enlace y la fecha del medio original.
 
@@ -18,7 +18,7 @@ Aplica primero la migración `news_emoji_20261130` en la base del backend. En el
 | `GEMINI_MODEL` | Identificador de un modelo disponible en el nivel gratuito de tu proyecto que admita salida JSON estructurada. |
 | `GEMINI_FALLBACK_MODEL` | Opcional. Modelo que se consulta si el principal sigue sin responder por un problema temporal. Si se omite o se deja vacío, se usa `gemini-3.8-flash`. Si coincide con el principal, solo se consulta ese modelo. |
 | `NEWS_BRIDGE_KEY` | Clave administrativa de al menos 32 caracteres para revisar, publicar y retirar noticias. |
-| `NEWS_RSS_FEEDS` | Opcional. Hasta diez direcciones HTTPS públicas separadas por comas. Vacía o ausente usa `https://www.goodnewsnetwork.org/feed/` y `https://www.optimistdaily.com/feed/`. |
+| `NEWS_RSS_FEEDS` | Opcional. Hasta diez direcciones HTTPS públicas separadas por comas. Vacía o ausente usa las cinco fuentes de `DEFAULT_NEWS_FEEDS` (`app/core/config.py`). |
 | `NEWS_INGEST_INTERVAL_HOURS` | Horas entre ciclos de cada proceso activo. Por defecto 12, mínimo 1. |
 | `NEWS_INGEST_BATCH_SIZE` | Máximo de noticias guardadas por ciclo. Por defecto 5, configurable de 1 a 50. Se evalúan hasta 15 candidatos por ciclo. |
 | `NEWS_INGEST_DAILY_CAP` | Máximo diario compartido entre publicaciones automáticas y borradores de la recolección. Se cuenta desde las 00:00 UTC. Retirar una noticia no libera un cupo. Por defecto 10, mínimo 1. |

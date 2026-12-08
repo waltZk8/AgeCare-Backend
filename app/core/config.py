@@ -19,7 +19,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.news_urls import canonical_source_url
 
-DEFAULT_NEWS_FEEDS = "https://www.goodnewsnetwork.org/feed/,https://www.optimistdaily.com/feed/"
+DEFAULT_NEWS_FEEDS = ",".join((
+    "https://www.goodnewsnetwork.org/feed/",
+    "https://theconversation.com/es/ciencia/articles.atom",
+    "https://ciencia.nasa.gov/feed/",
+    "https://www.optimistdaily.com/feed/",
+    "https://www.sciencedaily.com/rss/space_time.xml",
+))
 
 
 class WearableSimulatorSettings(BaseSettings):
