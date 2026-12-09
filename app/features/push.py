@@ -168,13 +168,7 @@ async def subscribe(payload:Subscription,request:Request,db=Depends(get_db),user
     settings=get_settings()
     if not _web_can_send(settings):
         raise AppError(503,'PUSH_NOT_CONFIGURED','Los avisos del dispositivo todavía no están habilitados.')
-    try:
-        claims=decode_payload(request.headers.get('authorization','').removeprefix('Bearer '),TokenType.ACCESS)
-        family=UUID(claims['sid'])
-    except (TokenPayloadError,KeyError,ValueError):
-        raise unauthorized('Vuelve a iniciar sesión antes de activar los avisos.') from None
-    await db.scalar(select(User.id).where(User.id==user.id).with_for_update())
-    await db.scalar(select(RefreshSession.id).where(RefreshSession.family_id==family).limit(1).with_for_update())
+    family = await _lock_mobile_session(db, request, user.id)
     count=len(list(await db.scalars(select(PushSubscription.id).where(PushSubscription.user_id==user.id))))
     digest=hashlib.sha256(payload.endpoint.encode()).hexdigest()
     row=await db.scalar(select(PushSubscription).where(PushSubscription.endpoint_hash==digest).with_for_update())

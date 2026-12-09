@@ -119,7 +119,8 @@ async def feed(db,user):
         for row in help_alerts:
             person = await db.scalar(select(User.full_name).where(User.id == row.author_id))
             label = author(row.patient_id, row.author_id, person)
-            add(f"help:{row.id}", f"{label} pidió ayuda", "chat", row.created_at, row.patient_id)
+            view = 'help' if contexts[row.patient_id]['role'] == 'doctor' else 'chat'
+            add(f"help:{row.id}", f"{label} pidió ayuda", view, row.created_at, row.patient_id)
             items[-1]["help_response"] = help_open(row, now)
     completion_ids = [patient.id for m, patient in memberships if m.role in HELP_RECIPIENT_ROLES]
     if completion_ids:

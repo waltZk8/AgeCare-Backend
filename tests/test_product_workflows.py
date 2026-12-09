@@ -336,6 +336,35 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         updated=await self.client.get('/api/v1/notifications',headers=self.headers('a'))
         self.assertTrue(updated.json()['items'][0]['read'])
 
+    async def test_push_subscription_revalidates_session_after_authentication(self):
+        from types import SimpleNamespace
+        from pydantic import SecretStr
+        from starlette.requests import Request
+        from app.core.exceptions import AppError
+        from app.features.push import Subscription, subscribe
+        from app.models.product import PushSubscription
+
+        credentials = {'email': 'a@example.com', 'password': 'Synthetic123!'}
+        first = (await self.client.post('/api/v1/auth/login', json=credentials)).json()
+        self.client.cookies.clear()
+        second = await self.client.post('/api/v1/auth/login', json=credentials)
+        self.assertEqual(second.status_code, 200)
+        payload = Subscription(endpoint='https://fcm.googleapis.com/fcm/send/fixture',
+            keys={'p256dh': base64.urlsafe_b64encode(bytes(65)).decode().rstrip('='),
+                  'auth': base64.urlsafe_b64encode(bytes(16)).decode().rstrip('=')})
+        settings = SimpleNamespace(push_enabled=True, push_private_key=SecretStr('fixture'),
+                                   push_subject='mailto:push@example.invalid')
+        # Pass the principal resolved before replacement directly to the handler.
+        request = Request({'type': 'http', 'headers': [
+            (b'authorization', ('Bearer ' + first['access_token']).encode()),
+        ]})
+        with patch('app.features.push.get_settings', return_value=settings):
+            async with self.sessions() as db:
+                with self.assertRaises(AppError) as error:
+                    await subscribe(payload, request, db, self.users['a'])
+                self.assertEqual(error.exception.status_code, 401)
+                self.assertIsNone(await db.scalar(select(PushSubscription.id)))
+
     async def test_push_rejects_ssrf_destinations_and_logout_removes_device(self):
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat

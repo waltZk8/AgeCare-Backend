@@ -214,14 +214,16 @@ async def cancel_active_pairing(db: AsyncSession, patient_id: UUID, now: datetim
     ).values(cancelled_at=now))
 
 
-async def revoke_elder_sessions(db: AsyncSession, user_id: UUID, now: datetime) -> None:
+async def revoke_elder_sessions(
+    db: AsyncSession, user_id: UUID, now: datetime, *, superseded: bool = False,
+) -> None:
     """Caller holds User FOR UPDATE, like refresh, logout and pairing."""
     await db.execute(update(ElderDevicePairing).where(
         ElderDevicePairing.created_elder_id == user_id, ElderDevicePairing.status == "claimed",
     ).values(status="expired"))
     await db.execute(update(RefreshSession).where(
         RefreshSession.user_id == user_id, RefreshSession.revoked_at.is_(None),
-    ).values(revoked_at=now))
+    ).values(revoked_at=now, superseded=superseded))
     await db.execute(delete(PushSubscription).where(PushSubscription.user_id == user_id))
     await db.execute(delete(DeviceToken).where(DeviceToken.user_id == user_id))
     await db.execute(delete(ReminderSyncCredential).where(ReminderSyncCredential.user_id == user_id))
@@ -383,7 +385,7 @@ async def _pairing_account(db: AsyncSession, patient, now: datetime):
         ).with_for_update(of=User))).one()
         if account.account_kind != "assisted" or account.profile_role != RoleType.ELDER:
             raise _elder_already_linked()
-        await revoke_elder_sessions(db, account.id, now)
+        await revoke_elder_sessions(db, account.id, now, superseded=True)
         return account.id, account.email, True
 
     user_id = uuid4()

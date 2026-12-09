@@ -471,8 +471,8 @@ class ElderPairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["user_id"], second["user_id"])
         self.assertNotEqual(first["session_id"], second["session_id"])
         self.assertEqual((await self.me(second)).status_code, 200)
-        self.assert_error(await self.me(rotated), 401, "UNAUTHORIZED")
-        self.assert_error(await self.refresh(rotated), 401, "UNAUTHORIZED")
+        self.assert_error(await self.me(rotated), 401, "SESSION_SUPERSEDED")
+        self.assert_error(await self.refresh(rotated), 401, "SESSION_SUPERSEDED")
         async with self.sessions() as db:
             count = await db.scalar(select(func.count()).select_from(PatientMember).where(
                 PatientMember.patient_id == self.patient.id, PatientMember.role == RoleType.ELDER,

@@ -401,6 +401,9 @@ class MobileNoticeApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(help_alerts, "deliver_mobile", new_callable=AsyncMock, return_value=2) as send:
             self.assertEqual((await self.api("POST", url, "elder", json=request)).json(), {"recipients": 3, "devices_accepted": 2})
             self.assertEqual(set(send.await_args.args[1]), {self.users[r] for r in ("family", "caregiver", "doctor")})
+        doctor_feed = (await self.api("GET", "/api/v1/notifications", "doctor")).json()["items"]
+        self.assertEqual([item["view"] for item in doctor_feed if item["key"].startswith("help:")],
+                         ["help"])
         async with self.sessions() as db:
             row = await db.scalar(select(HelpAlert))
             device = DeviceToken(user_id=self.users["doctor"], family_id=self.families["doctor"],
