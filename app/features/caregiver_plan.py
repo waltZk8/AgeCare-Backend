@@ -23,7 +23,7 @@ async def premium(db,user):
     return bool(await db.scalar(select(exists().where(Subscription.user_id==user.id,Subscription.status=='active',Subscription.plan_code.in_(PREMIUM_CODES)))))
 async def require_feature(db,user,feature):
     if feature not in FEATURES:raise ValueError('Not a premium feature')
-    if not await premium(db,user):raise AppError(402,'PREMIUM_REQUIRED','Disponible con el plan premium. Las funciones de cuidado diario siguen siendo gratuitas.')
+    if not await premium(db,user):raise AppError(402,'PREMIUM_REQUIRED','Disponible con el plan Pro. Las funciones de cuidado diario siguen siendo gratuitas.')
 async def caregiver(response:Response,user=Depends(get_current_user)):
     if user.profile_role!=RoleType.CAREGIVER:raise forbidden()
     response.headers['Cache-Control']='private, no-store'

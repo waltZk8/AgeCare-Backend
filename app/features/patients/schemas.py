@@ -78,6 +78,7 @@ class PatientDetailResponse(BaseModel):
     version:int=1
     owner_name:str|None=None
     role:RoleType|None=None
+    is_owner: bool = False
 
 
 class PatientEditRequest(BaseModel):

@@ -19,6 +19,7 @@ from app.models.circle import CircleInvitation, CircleMessage, CircleAttachment
 from app.models.enums import RoleType
 from app.models.patient_member import PatientMember
 from app.models.user import User
+from app.features.patients.service import ensure_family_circle_available
 from app.models.patient import Patient
 from app.core.capabilities import require_capability, capabilities
 from app.features.moderation_removals import visible
@@ -248,6 +249,8 @@ async def _accept_invitation(db: AsyncSession, user: User, candidate: CircleInvi
     existing = await db.scalar(select(PatientMember).where(PatientMember.patient_id == invitation.patient_id,PatientMember.user_id == user.id))
     if existing:
         raise AppError(409, "ALREADY_MEMBER", "Ya perteneces a este círculo. Tu rol actual se conserva.")
+    if user.profile_role == RoleType.FAMILY:
+        await ensure_family_circle_available(db, [user.id], except_patient=invitation.patient_id)
     db.add(PatientMember(patient_id=invitation.patient_id,user_id=user.id,role=invitation.role,is_owner=False))
     invitation.accepted_at = datetime.now(timezone.utc)
     try:

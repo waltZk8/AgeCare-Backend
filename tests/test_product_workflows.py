@@ -45,7 +45,7 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver')
         self.users={}
         async with self.sessions() as session:
-            for name,role in [('a','family'),('b','family'),('caregiver','caregiver'),('newcaregiver','caregiver'),('doctor','doctor'),('elder','elder'),('elder_b','elder')]:
+            for name,role in [('a','family'),('b','family'),('fresh_a','family'),('fresh_b','family'),('caregiver','caregiver'),('newcaregiver','caregiver'),('doctor','doctor'),('elder','elder'),('elder_b','elder')]:
                 self.users[name]=User(id=uuid4(),full_name='Cuenta '+name,email=name+'@example.com',profile_role=RoleType(role),email_verified=True,password_hash=self.password)
                 session.add(self.users[name])
             await session.flush()
@@ -75,17 +75,98 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         return response.json()
 
     async def test_two_families_can_create_their_own_circle_and_cannot_read_each_other(self):
-        for owner in ('a','b'):
+        created = {}
+        for owner in ('fresh_a','fresh_b'):
             response=await self.client.post('/api/v1/patients',headers=self.headers(owner),json={'full_name':'Nueva ficha '+owner,'birth_date':'1950-01-01'})
             self.assertEqual(response.status_code,201)
             new_id=response.json()['patient_id']
+            created[owner] = new_id
             invitation=await self.client.post('/api/v1/patients/'+new_id+'/invitations',headers=self.headers(owner),json={'email':'newcaregiver@example.com','role':'caregiver'})
             self.assertEqual(invitation.status_code,201,invitation.text)
             self.assertNotIn('invitation_url', invitation.json())
-        private=await self.client.get(self.path,headers=self.headers('b'))
+        private=await self.client.get('/api/v1/patients/' + created['fresh_a'],headers=self.headers('fresh_b'))
         self.assertEqual(private.status_code,403)
-        listed=await self.client.get('/api/v1/patients',headers=self.headers('b'))
-        self.assertTrue(all(r['patient_id']!=str(self.patients['a'].id) for r in listed.json()['items']))
+        listed=await self.client.get('/api/v1/patients',headers=self.headers('fresh_b'))
+        self.assertTrue(all(r['patient_id']!=created['fresh_a'] for r in listed.json()['items']))
+
+    async def test_family_limit_create_accept_and_restore(self):
+        path_b = '/api/v1/patients/' + str(self.patients['b'].id)
+        request = {'full_name': 'Otra ficha', 'birth_date': '1950-01-01'}
+        blocked = await self.client.post('/api/v1/patients', headers=self.headers('a'), json=request)
+        invitation = await self.client.post(path_b + '/invitations',
+            headers=self.headers('b'), json={'email': self.users['a'].email, 'role': 'family'})
+        self.assertEqual(invitation.status_code, 201, invitation.text)
+        payload = invitation.json()
+        token_result = await self.client.post('/api/v1/invitations/accept',
+            headers=self.headers('a'), json={'token': payload['token']})
+        pending = (await self.client.get('/api/v1/invitations/pending',
+            headers=self.headers('a'))).json()['items']
+        by_id = await self.client.post(
+            f"/api/v1/invitations/{pending[0]['invitation_id']}/accept",
+            headers=self.headers('a'))
+        for rejected in (blocked, token_result, by_id):
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertEqual(rejected.json()['error']['code'], 'FAMILY_CIRCLE_LIMIT')
+        self.assertEqual((await self.client.post(self.path + '/archive',
+            headers=self.headers('a'), json={'version': 1})).status_code, 200)
+        self.assertEqual((await self.client.post('/api/v1/patients',
+            headers=self.headers('a'), json=request)).status_code, 201)
+        restore = await self.client.post(self.path + '/restore',
+            headers=self.headers('a'), json={'version': 2})
+        self.assertEqual(restore.status_code, 409, restore.text)
+        self.assertEqual(restore.json()['error']['code'], 'FAMILY_CIRCLE_LIMIT')
+
+    async def test_family_legacy_memberships_remain_and_restore_checks_all_families(self):
+        async with self.sessions() as db:
+            db.add(PatientMember(patient_id=self.patients['a'].id,
+                user_id=self.users['b'].id, role=RoleType.FAMILY, is_owner=False))
+            await db.commit()
+        active = await self.client.get('/api/v1/patients', headers=self.headers('b'))
+        self.assertEqual(len(active.json()['items']), 2)
+        self.assertEqual((await self.client.post(self.path + '/archive',
+            headers=self.headers('a'), json={'version': 1})).status_code, 200)
+        restore = await self.client.post(self.path + '/restore',
+            headers=self.headers('a'), json={'version': 2})
+        self.assertEqual(restore.status_code, 409)
+        self.assertEqual(restore.json()['error']['code'], 'FAMILY_CIRCLE_LIMIT')
+        b_path = '/api/v1/patients/' + str(self.patients['b'].id)
+        self.assertEqual((await self.client.post(b_path + '/archive',
+            headers=self.headers('b'), json={'version': 1})).status_code, 200)
+        self.assertEqual((await self.client.post(self.path + '/restore',
+            headers=self.headers('a'), json={'version': 2})).status_code, 200)
+
+    async def test_archived_patient_data_are_denied_across_modules(self):
+        from sqlalchemy import text
+        from test_fg_migrations import migration
+        from app.features.elder_pairing import _enabled
+        from app.features.spike_integration import provider_enabled
+        async with self.engine.begin() as connection:
+            await connection.execute(text(migration('20261214_sensitive_text.py').VIEW_SQL))
+        app.dependency_overrides[_enabled] = lambda: None
+        app.dependency_overrides[provider_enabled] = lambda: SimpleNamespace()
+        record = await self.client.post(self.path + '/controls', headers=self.headers('a'),
+            json={'control_date': '2026-12-02', 'kind': 'exam', 'notes': 'Documento ficticio'})
+        self.assertEqual(record.status_code, 201, record.text)
+        endpoints = ('/vitals', '/vitals/latest', '/medications', '/doses',
+                     '/activities', '/overview', '/wellbeing', '/controls', '/photos',
+                     '/care-notes', '/dose-alerts', '/vital-thresholds', '/messages',
+                     '/assistant/conversations', '/elder-pairings/current', '/wearable/status',
+                     '/caregiver-contacts', f"/controls/{record.json()['control_id']}/attachments")
+        for suffix in endpoints:
+            with self.subTest(active_endpoint=suffix):
+                who = 'elder' if suffix == '/wearable/status' else 'a'
+                active = await self.client.get(self.path + suffix, headers=self.headers(who))
+                self.assertEqual(active.status_code, 200, active.text)
+        self.assertEqual((await self.client.post(self.path + '/archive',
+            headers=self.headers('a'), json={'version': 1})).status_code, 200)
+        for suffix in endpoints:
+            with self.subTest(archived_endpoint=suffix):
+                who = 'elder' if suffix == '/wearable/status' else 'a'
+                rejected = await self.client.get(self.path + suffix, headers=self.headers(who))
+                self.assertIn(rejected.status_code, (403, 404), rejected.text)
+        question = await self.client.post(self.path + '/assistant/messages',
+            headers=self.headers('a'), json={'text': 'Resume los registros'})
+        self.assertEqual(question.status_code, 404, question.text)
 
     async def test_doctor_cannot_read_photos_or_change_routine_or_access_chat(self):
         activity=await self.activity()

@@ -27,10 +27,26 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db: await set_caregiver_plan(db,self.users['caregiver'].id,enabled);await db.commit()
     async def upload(self,category='general'):
         return await self.client.post(self.path+'/photos',headers=self.headers('caregiver'),json={'caption':'Prueba','category':category,'image_base64':base64.b64encode(shared.picture()).decode()})
+    async def test_plan_pro_cli_service(self):
+        from scripts.plan_pro import change_plan
+        email = self.users['caregiver'].email
+        async with self.sessions() as db:
+            self.assertFalse(await change_plan(db, email, 'ver'))
+            self.assertTrue(await change_plan(db, email, 'activar'))
+            self.assertTrue(await change_plan(db, email, 'activar'))
+            self.assertTrue(await change_plan(db, email, 'ver'))
+            self.assertFalse(await change_plan(db, email, 'desactivar'))
+            self.assertFalse(await change_plan(db, email, 'ver'))
+            with self.assertRaisesRegex(ValueError, 'no es de perfil Cuidadora'):
+                await change_plan(db, self.users['family'].email, 'activar')
+            with self.assertRaisesRegex(ValueError, 'No existe'):
+                await change_plan(db, 'inexistente@example.invalid', 'ver')
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Subscription)), 2)
+
     async def test_free_gates_daily_care_and_no_public_activation(self):
         state=await self.request();self.assertEqual(state.json()['plan'],'free');self.assertEqual(set(state.json()['features']),set(FEATURES));self.assertFalse(any(state.json()['features'].values()))
         for path in ('/offers','/history','/report'):
-            r=await self.request(path);self.assertEqual(r.status_code,402,r.text);self.assertIn('PREMIUM_REQUIRED',r.text)
+            r=await self.request(path);self.assertEqual(r.status_code,402,r.text);self.assertIn('PREMIUM_REQUIRED',r.text);self.assertIn('plan Pro',r.json()['error']['message'])
         self.assertEqual((await self.request('/featured','PUT',data={'enabled':True})).status_code,402)
         self.assertEqual((await self.upload()).status_code,402)
         self.assertEqual((await self.upload('clinical')).status_code,201)

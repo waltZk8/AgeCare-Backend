@@ -6,12 +6,39 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import forbidden, not_found
+from app.core.exceptions import AppError, forbidden, not_found
 from app.features.patients.schemas import PatientCreateRequest
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 from app.models.user import User
+
+
+async def lock_circle_accounts(db: AsyncSession, user_ids: list[UUID]) -> None:
+    # Restore may affect several family accounts. Lock them in a stable order.
+    await db.execute(select(User.id).where(User.id.in_(user_ids))
+                     .order_by(User.id).with_for_update(of=User))
+
+
+async def ensure_family_circle_available(
+    db: AsyncSession, user_ids: list[UUID], *, except_patient: UUID | None = None,
+) -> None:
+    """Call after locking these user rows for the duration of the write."""
+    if not user_ids:
+        return
+    active = select(PatientMember.id).join(Patient).where(
+        PatientMember.user_id.in_(user_ids), Patient.archived_at.is_(None),
+    )
+    if except_patient is not None:
+        active = active.where(Patient.id != except_patient)
+    if await db.scalar(active.limit(1)) is not None:
+        raise AppError(
+            409, 'FAMILY_CIRCLE_LIMIT',
+            'Una cuenta Familia solo puede estar en un círculo activo. '
+            'Si tú ya tienes uno, pide al responsable que retire tu acceso o, si es tu ficha, '
+            'elimínala desde la app antes de continuar. Para restaurar, resuelve primero '
+            'los vínculos de familiares que ya tengan otro círculo activo.',
+        )
 
 
 async def create_patient(db: AsyncSession, data: PatientCreateRequest, owner: User) -> Patient:
@@ -27,6 +54,8 @@ async def create_patient(db: AsyncSession, data: PatientCreateRequest, owner: Us
     """
     if getattr(owner, "profile_role", RoleType.FAMILY) != RoleType.FAMILY:
         raise forbidden("Tu perfil se incorpora a un círculo mediante una invitación del familiar responsable.")
+    await lock_circle_accounts(db, [owner.id])
+    await ensure_family_circle_available(db, [owner.id])
     patient = Patient(
         full_name=data.full_name,
         birth_date=data.birth_date,

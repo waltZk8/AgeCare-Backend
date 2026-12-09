@@ -19,7 +19,9 @@ from app.features.patients.schemas import (
     PatientCreateResponse,
     PatientDetailResponse,
 )
-from app.features.patients.service import create_patient, get_patient_for_member
+from app.features.patients.service import (
+    create_patient, ensure_family_circle_available, get_patient_for_member, lock_circle_accounts,
+)
 from app.models.user import User
 
 router = APIRouter(prefix="/patients", tags=["patients"])
@@ -66,6 +68,7 @@ async def get_patient_endpoint(
     """
     patient = await get_patient_for_member(db, patient_id, current_user)
     owner_name=await db.scalar(select(User.full_name).join(PatientMember,PatientMember.user_id==User.id).where(PatientMember.patient_id==patient.id,PatientMember.is_owner.is_(True)).limit(1))
+    membership = next(m for m in patient.members if m.user_id == current_user.id)
     return PatientDetailResponse(
         patient_id=patient.id,
         full_name=patient.full_name,
@@ -75,7 +78,7 @@ async def get_patient_endpoint(
         conditions=patient.conditions,
         notes=patient.notes,
         wearable=None,version=patient.version,owner_name=owner_name,
-        role=await db.scalar(select(PatientMember.role).where(PatientMember.patient_id==patient.id,PatientMember.user_id==current_user.id)),
+        role=membership.role, is_owner=membership.is_owner,
     )
 
 
@@ -107,5 +110,13 @@ async def archive_patient(patient_id:UUID,payload:PatientVersionRequest,db:Async
 @router.post('/{patient_id}/restore')
 async def restore_patient(patient_id:UUID,payload:PatientVersionRequest,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
     row=await owned_record(db,patient_id,user,payload.version)
-    if row.archived_at is not None:row.archived_at=None;row.version+=1;await db.commit()
+    if row.archived_at is not None:
+        family_ids = list(await db.scalars(select(User.id).join(
+            PatientMember, PatientMember.user_id == User.id
+        ).where(PatientMember.patient_id == patient_id, User.profile_role == RoleType.FAMILY)))
+        await lock_circle_accounts(db, family_ids)
+        await ensure_family_circle_available(db, family_ids, except_patient=patient_id)
+        row.archived_at = None
+        row.version += 1
+        await db.commit()
     return {'patient_id':row.id,'version':row.version,'archived':False}
