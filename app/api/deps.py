@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.exceptions import unauthorized
+from app.core.exceptions import session_superseded, unauthorized
 from app.core.security import TokenPayloadError, TokenType, decode_token
 from app.core.security import decode_payload
 from app.models.product import RefreshSession
@@ -56,6 +56,12 @@ async def get_current_user(
     if claims.get('sid'):
         active = await db.scalar(select(RefreshSession.id).where(RefreshSession.family_id==UUID(claims['sid']), RefreshSession.user_id==user_id, RefreshSession.revoked_at.is_(None), RefreshSession.used_at.is_(None), RefreshSession.expires_at > datetime.now(timezone.utc)).limit(1))
         if active is None:
+            superseded = await db.scalar(select(RefreshSession.id).where(
+                RefreshSession.family_id == UUID(claims['sid']),
+                RefreshSession.user_id == user_id, RefreshSession.superseded.is_(True),
+            ).limit(1))
+            if superseded is not None:
+                raise session_superseded()
             raise unauthorized('La sesión se cerró. Inicia sesión nuevamente.')
 
     return user

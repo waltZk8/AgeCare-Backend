@@ -24,7 +24,7 @@ class LoginTests(unittest.TestCase):
 
     def setUp(self) -> None:
         _hits.clear()
-        self.db = SimpleNamespace(scalar=AsyncMock(return_value=self.user),add=Mock(),commit=AsyncMock())
+        self.db = SimpleNamespace(scalar=AsyncMock(return_value=self.user),execute=AsyncMock(),add=Mock(),commit=AsyncMock())
 
         async def override_db():
             yield self.db

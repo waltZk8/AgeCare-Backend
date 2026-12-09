@@ -150,16 +150,17 @@ class SharedCareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.delete(url, headers=self.headers('family'))).status_code,204)
         self.assertEqual((await self.client.get(url, headers=self.headers('elder'))).status_code,404)
 
-    async def test_caregiver_shares_photo_family_reads_and_outsider_cannot(self):
+    async def test_caregiver_pro_reads_recuerdos_but_cannot_upload(self):
         from app.features.caregiver_plan import set_caregiver_plan
         async with self.sessions() as db:
             await set_caregiver_plan(db,self.users['caregiver'].id,True)
             await db.commit()
-        self.assertTrue((await self.client.get(self.path+'/photos', headers=self.headers('caregiver'))).json()['can_upload'])
-        created = await self.upload('caregiver')
+        self.assertFalse((await self.client.get(self.path+'/photos', headers=self.headers('caregiver'))).json()['can_upload'])
+        self.assertEqual((await self.upload('caregiver')).status_code,403)
+        created = await self.upload('family')
         self.assertEqual(created.status_code,201)
         photo_id = created.json()['photo_id']
-        self.assertEqual((await self.client.get(self.path+'/photos/'+photo_id, headers=self.headers('family'))).status_code,200)
+        self.assertEqual((await self.client.get(self.path+'/photos/'+photo_id, headers=self.headers('caregiver'))).status_code,200)
         listing = (await self.client.get(self.path+'/photos',headers=self.headers('family'))).json()
         self.assertTrue(listing['items'][0]['can_delete'])
         self.assertEqual((await self.client.post(self.path+'/photos',headers=self.headers('outsider'),json={'caption':'No permitido','image_base64':base64.b64encode(picture()).decode()})).status_code,403)
@@ -224,8 +225,9 @@ class SharedCareTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(feed['can_upload'])
         legacy = (await self.client.get(self.path+'/photos', headers=self.headers('family'))).json()
         self.assertEqual([row['photo_id'] for row in legacy['items']], [general.json()['photo_id']])
-        for role in ['family','caregiver','doctor']:
+        for role in ['family','doctor']:
             self.assertTrue((await self.client.get(self.path+'/photos?category=clinical', headers=self.headers(role))).json()['can_upload'])
+        self.assertFalse((await self.client.get(self.path+'/photos?category=clinical', headers=self.headers('caregiver'))).json()['can_upload'])
         self.assertEqual((await self.categorized_upload('elder')).status_code,403)
         self.assertEqual((await self.categorized_upload(category='unknown')).status_code,422)
 

@@ -44,7 +44,7 @@ class CaregiverReviewMigrationTests(unittest.TestCase):
     def test_postgres_sql_one_head_and_parent(self):
         output=StringIO();cfg=Config(output_buffer=output);cfg.set_main_option('script_location',str(shared.ROOT/'alembic'))
         scripts=ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(),['assistant_20261215'])
+        self.assertEqual(scripts.get_heads(),['one_session_20261216'])
         self.assertEqual(scripts.get_revision('caregiver_reviews_20261211').down_revision,'daily_wellbeing_20261210')
         settings=get_settings().model_copy(update={'database_url':'postgresql+asyncpg://fixture:fixture@localhost:1/offline','database_ssl':False})
         with patch('app.core.config.get_settings',return_value=settings):

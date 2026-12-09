@@ -16,7 +16,7 @@ from app.models.shared_care import CareControl
 from app.models.patient import Patient
 from app.models.patient_member import PatientMember
 
-FEATURES=('family_photos','job_offers','featured_profile','extended_reports')
+FEATURES=('job_offers','featured_profile','extended_reports')
 PREMIUM_CODES=('gold','platinum','provider') # Existing codes; premium is an entitlement, not a charge.
 router=APIRouter(prefix='/caregiver-plan',tags=['caregiver-plan'])
 async def premium(db,user):

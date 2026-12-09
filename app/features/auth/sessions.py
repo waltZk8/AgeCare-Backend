@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import Request, Response
 from sqlalchemy import select, update, delete
 from app.core.config import get_settings
-from app.core.exceptions import AppError, unauthorized
+from app.core.exceptions import AppError, session_superseded, unauthorized
 from app.core.security import create_access_token, create_refresh_token, decode_payload, TokenType, TokenPayloadError
 from app.models.product import RefreshSession, PushSubscription
 from app.models.mobile_notices import DeviceToken, ReminderSyncCredential
@@ -48,7 +48,14 @@ def clear_cookie(response):
 
 async def issue(db, user_id, origin=None, family_id=None, expires_at=None):
     now = datetime.now(timezone.utc)
-    family_id = family_id or uuid4()
+    if family_id is None:
+        await db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+        await db.execute(update(RefreshSession).where(
+            RefreshSession.user_id == user_id, RefreshSession.revoked_at.is_(None),
+        ).values(revoked_at=now, superseded=True))
+        for model in (PushSubscription, DeviceToken, ReminderSyncCredential):
+            await db.execute(delete(model).where(model.user_id == user_id))
+        family_id = uuid4()
     token_id = uuid4()
     expires = expires_at or now + timedelta(days=get_settings().refresh_token_expire_days)
     token = create_refresh_token(user_id, family_id, token_id, expires)
@@ -100,6 +107,8 @@ async def refresh(db,token,request,explicit=False,expected_user_id=None,expected
         if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and origin != row.origin):
             raise AppError(403, 'SESSION_ORIGIN_MISMATCH', 'Renueva la sesión desde el mismo sitio donde iniciaste sesión.')
         require_context(row,expected_user_id,expected_session_id)
+    if row.superseded:
+        raise session_superseded()
     if row.used_at is not None:
         await db.execute(delete(PushSubscription).where(PushSubscription.family_id==family))
         await db.execute(delete(DeviceToken).where(DeviceToken.family_id == family))

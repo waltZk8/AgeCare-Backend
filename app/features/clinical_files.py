@@ -12,7 +12,7 @@ import zipfile
 from datetime import datetime, timezone
 
 import anyio
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import BackgroundTasks, APIRouter, Depends, Query, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import undefer
 from app.api.deps import get_current_user
@@ -20,7 +20,9 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.features.circle_router import member
 from app.features.moderation_removals import visible
-from app.features.shared_care import editable, normalize_photo
+from app.core.capabilities import capabilities, require_capability
+from app.features.shared_care import normalize_photo
+from app.features.push import notify_members
 from app.models.shared_care import CareControl, ControlAttachment, PhotoStorageLock
 
 router = APIRouter(prefix='/patients/{patient_id}/controls/{control_id}/attachments', tags=['clinical-files'])
@@ -196,7 +198,7 @@ async def record_access(db, patient, record, user, *, write=False, lock=False):
     if row is None:
         raise not_found()
     if write:
-        editable(membership)
+        require_capability(membership, 'clinical_photos.write')
         if row.author_id != user.id:
             raise forbidden('Solo el autor puede modificar los adjuntos del registro.')
     return row
@@ -213,11 +215,11 @@ async def listing(patient_id:UUID, control_id:UUID, response:Response, db=Depend
     files = await db.scalars(select(ControlAttachment).where(ControlAttachment.control_id==control_id,
         ControlAttachment.patient_id==patient_id,visible('photo',ControlAttachment.id)).order_by(ControlAttachment.created_at,ControlAttachment.id))
     response.headers['Cache-Control']='private, no-store'
-    return dict(items=[metadata(f) for f in files],version=row.version,can_edit=row.author_id==user.id and (await member(db,patient_id,user)).role.value in ('family','caregiver','doctor'))
+    return dict(items=[metadata(f) for f in files],version=row.version,can_edit=row.author_id==user.id and 'clinical_photos.write' in capabilities(await member(db,patient_id,user)))
 
 
 @router.post('',status_code=201)
-async def upload(patient_id:UUID, control_id:UUID, request:Request, filename:str=Query(...,min_length=1,max_length=240),
+async def upload(patient_id:UUID, control_id:UUID, request:Request, background_tasks: BackgroundTasks, filename:str=Query(...,min_length=1,max_length=240),
                  version:int=Query(...,ge=1), client_id:UUID=Query(...), db=Depends(get_db), user=Depends(get_current_user)):
     await record_access(db,patient_id,control_id,user,write=True)
     declared = request.headers.get('content-length')
@@ -258,6 +260,7 @@ async def upload(patient_id:UUID, control_id:UUID, request:Request, filename:str
     row.edited_at,row.edited_by_id=datetime.now(timezone.utc),user.id
     await db.commit()
     await db.refresh(file)
+    background_tasks.add_task(notify_members,patient_id,user.id,'controls.read','document',resource_id=file.id)
     return {**metadata(file),'version':row.version}
 
 

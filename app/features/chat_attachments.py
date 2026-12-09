@@ -95,11 +95,7 @@ async def upload(patient_id: UUID, request: Request, background_tasks: Backgroun
     if not raw or len(raw) > MAX_RAW or (payload.kind == 'image' and len(raw) > 2 * 1024 * 1024):
         raise AppError(413, 'CHAT_FILE_TOO_LARGE', 'Fotos: máximo 2 MB. Audio: máximo 3 MB y 60 segundos.')
     if payload.kind == 'image':
-        require_capability(membership, 'photos.read')
-        from app.models.enums import RoleType
-        if membership.role==RoleType.CAREGIVER:
-            from app.features.caregiver_plan import require_feature
-            await require_feature(db,user,'family_photos')
+        require_capability(membership, 'chat.images.write')
     digest = hashlib.sha256(payload.kind.encode() + b'\x00' + payload.text.encode() + b'\x00' + raw).hexdigest()
     await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     old = await db.scalar(select(CircleMessage).where(CircleMessage.author_id == user.id, CircleMessage.client_id == payload.client_id))
@@ -130,7 +126,7 @@ async def upload(patient_id: UUID, request: Request, background_tasks: Backgroun
     await db.flush()
     db.add(CircleAttachment(message_id=message.id, patient_id=patient_id, kind=payload.kind, media_type=mime, size_bytes=len(content), duration_ms=duration, content=content))
     await db.commit()
-    background_tasks.add_task(notify_members, patient_id, user.id, 'chat.read')
+    background_tasks.add_task(notify_members, patient_id, user.id, 'chat.read', 'chat', resource_id=message.id)
     return {'message_id': message.id, 'existing': False}
 
 @router.get('/attachments/{message_id}')

@@ -380,10 +380,14 @@ async def reply_in_chat(bind, patient_id, user_id, text):
                     answer = result['answer']
                 except AppError as error:
                     answer = error.message
-            db.add(CircleMessage(patient_id=patient_id, author_id=user_id, author_role=membership.role,
-                                 text=answer[:2000], is_assistant=True))
+            message = CircleMessage(patient_id=patient_id, author_id=user_id,
+                                    author_role=membership.role,
+                                    text=answer[:2000], is_assistant=True)
+            db.add(message)
+            await db.flush()
+            message_id = message.id
             await db.commit()
         from app.features.push import notify_members
-        await notify_members(patient_id, user_id, 'chat.read')
+        await notify_members(patient_id, user_id, 'chat.read', 'chat', resource_id=message_id)
     except Exception as error:  # el mensaje de la persona ya quedó guardado
         logger.warning('assistant chat reply failed: %s', type(error).__name__)

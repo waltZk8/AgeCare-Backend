@@ -1,4 +1,4 @@
-"""FCM HTTP v1, sin destinos configurables ni información clínica en el mensaje."""
+"""FCM HTTP v1. El texto visible se proyecta en el servidor por tipo de aviso."""
 import asyncio
 import json
 import logging
@@ -29,6 +29,16 @@ BODIES = {
     "help": "Pidieron ayuda en tu círculo. Abre AgeCare para consultar.",
     "activity_done": "Se marcó una actividad como realizada. Abre AgeCare para consultar.",
     "update": "Tienes novedades. Abre AgeCare para consultar.",
+    "chat": "Recibiste un mensaje en el chat de tu círculo.",
+    "memory": "Subieron una foto a Recuerdos.",
+    "clinical_photo": "Subieron una foto clínica.",
+    "document": "Agregaron un documento de salud.",
+    "control": "Actualizaron un registro de la bitácora.",
+    "routine": "Actualizaron una actividad de tu rutina.",
+    "dose": "Hay una toma de medicamento por revisar.",
+    "vital": "Hay una alerta de signo vital.",
+    "fall": "Hay un aviso de caída.",
+    "inquiry": "Hay una novedad en tus consultas del Marketplace.",
 }
 
 
@@ -70,24 +80,32 @@ class FcmSender:
             return self._token
 
     async def send(self, client, token, category, extra=None):
+        data = dict(extra or {})
+        title = data.pop("title", None)
+        body = data.pop("body", None)
+        personalized = bool(title and body)
         message = {
             "token": token,
-            "data": {"category": category, **(extra or {})},
+            "data": {"category": category, **data},
         }
         if category == AGENDA_CHANGED:
             message["android"] = {"priority": "HIGH", "ttl": "600s", "collapse_key": AGENDA_CHANGED}
         elif category == HELP_RING:
             message["android"] = {"priority": "HIGH", "ttl": "60s"}
         else:
-            message["notification"] = {"title": "AgeCare", "body": BODIES[category]}
+            message["notification"] = {
+                "title": title if personalized else "AgeCare",
+                "body": body if personalized else BODIES[category],
+            }
             if category == 'help' and (extra or {}).get('simulation') == 'true':
                 message['notification']['body'] = 'SIMULACIÓN de pedido de ayuda en tu círculo. Abre AgeCare.'
             message["android"] = {
                 "priority": "HIGH",
-                "ttl": "3600s",
+                "ttl": "900s" if personalized and category != "help" else "3600s",
                 "notification": {
                     "channel_id": HELP_CHANNEL if category == "help" else UPDATES_CHANNEL,
                     "visibility": "PRIVATE",
+                    **({"tag": data["group"]} if data.get("group") else {}),
                 },
             }
         payload = {"message": message}

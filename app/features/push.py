@@ -28,6 +28,12 @@ from app.models.patient import Patient
 from app.models.enums import RoleType
 from app.models.mobile_notices import DeviceToken
 from app.features.fcm import AGENDA_CHANGED, active_sessions, deliver_mobile, get_sender
+from app.features.moderation_removals import is_removed, visible
+from app.models.circle import CircleAttachment, CircleMessage
+from app.models.marketplace import CareInquiry
+from app.models.routine import RoutineActivity
+from app.features.push_copy import actor_name, chat_preview, copy
+from app.models.shared_care import CareControl, CirclePhoto, ControlAttachment
 
 router=APIRouter(prefix='/notifications/push',tags=['push'])
 logger=logging.getLogger('agecare.push')
@@ -230,33 +236,118 @@ async def _notify_web(user_id):
         logger.warning('push_background_unavailable')
 
 
-async def notify_user(user_id, category="update"):
+async def notify_user(user_id, category="update", *, inquiry_id=None, actor_id=None):
     if get_sender() is not None:
         try:
             async with AsyncSessionLocal() as db:
-                await deliver_mobile(db, [user_id], category)
+                if category == 'inquiry' and inquiry_id is not None:
+                    inquiry = await db.get(CareInquiry, inquiry_id)
+                    participants = {inquiry.family_id, inquiry.caregiver_id} if inquiry else set()
+                    if user_id == actor_id or participants != {user_id, actor_id}:
+                        return
+                    allowed = await db.scalar(select(User.id).where(
+                        User.id == user_id, User.profile_role.in_((RoleType.FAMILY, RoleType.CAREGIVER)),
+                    ))
+                    if allowed is None or await is_removed(db, 'caregiver_profile', inquiry.caregiver_id):
+                        return
+                    title = await actor_name(db, actor_id)
+                    preview = copy(title, 'Actualizó una consulta del Marketplace.')
+                    await deliver_mobile(db, [user_id], category, payload_for=lambda _: preview)
+                else:
+                    await deliver_mobile(db, [user_id], category)
                 await db.commit()
         except Exception:
             logger.warning("fcm_background_unavailable")
     await _notify_web(user_id)
 
 
-async def notify_members(patient_id,exclude_user_id,capability, category="update"):
+_PUSH_CAPABILITY = {
+    'chat': 'chat.read', 'memory': 'photos.read',
+    'clinical_photo': 'clinical_photos.read', 'document': 'controls.read',
+    'control': 'controls.read', 'routine': 'routine.read',
+    'activity_done': 'routine.read',
+    'dose': 'dose_alerts.read', 'vital': 'dose_alerts.read', 'fall': 'dose_alerts.read',
+}
+_PUSH_RESOURCE = {
+    'chat': (CircleMessage, 'chat_message'),
+    'memory': (CirclePhoto, 'photo'),
+    'clinical_photo': (CirclePhoto, 'photo'),
+    'document': (ControlAttachment, 'photo'),
+    'control': (CareControl, None),
+    'routine': (RoutineActivity, None),
+    'activity_done': (RoutineActivity, None),
+}
+_PUSH_ACTION = {
+    'memory': 'Subió una foto a Recuerdos de',
+    'clinical_photo': 'Subió una foto clínica de',
+    'document': 'Agregó un documento de salud de',
+    'control': 'Actualizó la bitácora de',
+    'routine': 'Actualizó la rutina de',
+    'activity_done': 'Marcó una actividad como realizada para',
+    'dose': 'Hay una toma pendiente de confirmar de',
+    'vital': 'Hay un aviso de signo fuera de rango de',
+    'fall': 'Hay un aviso de caída de',
+}
+
+
+async def _circle_preview(db, patient, category, resource, actor_id):
+    if category == 'chat' and resource is not None:
+        title = 'Asistente de AgeCare' if resource.is_assistant else await actor_name(
+            db, resource.author_id, resource.author_role)
+        attachment = await db.scalar(select(CircleAttachment.kind).where(
+            CircleAttachment.message_id == resource.id))
+        body = {'audio': 'Envió un mensaje de voz.', 'image': 'Envió una foto.'}.get(attachment)
+        if body is None:
+            body = ('Respondió en el chat.' if resource.is_assistant
+                    else chat_preview(resource.text))
+        group = 'chat-' + hashlib.sha256(patient.id.bytes).hexdigest()[:24]
+        return copy(title, body, group=group)
+    if category not in _PUSH_ACTION:
+        return None
+    role = await db.scalar(select(PatientMember.role).where(
+        PatientMember.patient_id == patient.id, PatientMember.user_id == actor_id,
+    )) if actor_id is not None else None
+    title = await actor_name(db, actor_id, role) if actor_id is not None else 'AgeCare'
+    return copy(title, f'{_PUSH_ACTION[category]} {patient.full_name}.')
+
+
+async def notify_members(patient_id, exclude_user_id, capability, category="update", *, resource_id=None):
     if not _web_can_send(get_settings()) and get_sender() is None:
         return
     try:
         async with AsyncSessionLocal() as db:
-            rows=await db.scalars(select(PatientMember).join(Patient,Patient.id==PatientMember.patient_id).where(Patient.archived_at.is_(None),PatientMember.patient_id==patient_id,PatientMember.user_id!=exclude_user_id).limit(100))
-            members = [r for r in rows if capability in capabilities(r)]
-            ids = [r.user_id for r in members]
+            patient = await db.scalar(select(Patient).where(
+                Patient.id == patient_id, Patient.archived_at.is_(None)))
+            if patient is None:
+                return
+            resource = None
+            if resource_id is not None and category in _PUSH_RESOURCE:
+                model, moderation_type = _PUSH_RESOURCE[category]
+                query = select(model).where(model.id == resource_id, model.patient_id == patient_id)
+                if moderation_type:
+                    query = query.where(visible(moderation_type, model.id))
+                resource = await db.scalar(query)
+                if resource is None:
+                    return
+            rows = await db.scalars(select(PatientMember).where(
+                PatientMember.patient_id == patient_id,
+                PatientMember.user_id != exclude_user_id,
+            ).limit(100))
+            required = _PUSH_CAPABILITY.get(category, capability)
+            members = [row for row in rows if {capability, required}.issubset(capabilities(row))]
+            ids = [row.user_id for row in members]
             if get_sender() is not None:
                 try:
-                    mobile_ids = [r.user_id for r in members if category != "activity_done"
-                                  or r.role in (RoleType.FAMILY, RoleType.CAREGIVER)]
-                    await deliver_mobile(db, mobile_ids, category)
+                    mobile_ids = [row.user_id for row in members if category != 'activity_done'
+                                  or row.role in (RoleType.FAMILY, RoleType.CAREGIVER)]
+                    preview = await _circle_preview(db, patient, category, resource, exclude_user_id)
+                    if preview:
+                        await deliver_mobile(db, mobile_ids, category, payload_for=lambda _: preview)
+                    else:
+                        await deliver_mobile(db, mobile_ids, category)
                     await db.commit()
                 except Exception:
-                    logger.warning("fcm_circle_unavailable")
+                    logger.warning('fcm_circle_unavailable')
         for user_id in ids:
             await _notify_web(user_id)
     except Exception:

@@ -48,8 +48,8 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
         for path in ('/offers','/history','/report'):
             r=await self.request(path);self.assertEqual(r.status_code,402,r.text);self.assertIn('PREMIUM_REQUIRED',r.text);self.assertIn('plan Pro',r.json()['error']['message'])
         self.assertEqual((await self.request('/featured','PUT',data={'enabled':True})).status_code,402)
-        self.assertEqual((await self.upload()).status_code,402)
-        self.assertEqual((await self.upload('clinical')).status_code,201)
+        self.assertEqual((await self.upload()).status_code,403)
+        self.assertEqual((await self.upload('clinical')).status_code,403)
         record=await self.client.post(self.path+'/controls',headers=self.headers('caregiver'),json={'control_date':'2026-12-02','notes':'Registro gratuito'});self.assertEqual(record.status_code,201,record.text)
         chat=await self.client.post(self.path+'/messages',headers=self.headers('caregiver'),json={'text':'Texto gratuito','client_id':str(uuid4())});self.assertEqual(chat.status_code,201,chat.text)
         self.assertIn((await self.request('','POST',data={'plan':'premium'})).status_code,(404,405))
@@ -67,7 +67,8 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
         await self.grant()
         async with self.sessions() as db:await publish_offer(db,OfferInput(title='Oferta ficticia',description='Solo QA',contact='Contacto ficticio'));await db.commit()
         self.assertEqual(len((await self.request('/offers')).json()['items']),1)
-        self.assertEqual((await self.upload()).status_code,201)
+        self.assertEqual((await self.upload()).status_code,403)
+        self.assertEqual((await self.upload('clinical')).status_code,403)
         r=await self.request('/featured','PUT',data={'enabled':True});self.assertEqual(r.status_code,200,r.text)
         catalog=await self.client.get('/api/v1/marketplace/caregivers',headers=self.headers('family'));self.assertTrue(catalog.json()['items'][0]['featured'])
         await self.grant(False)
@@ -82,13 +83,13 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             member=await db.scalar(select(PatientMember).where(PatientMember.patient_id==self.patient.id,PatientMember.user_id==self.users['caregiver'].id));member.role=shared.RoleType.FAMILY;await db.commit()
         self.assertEqual((await self.request('/history')).json()['items'],[])
-    async def test_chat_image_premium_and_audio_not_gated(self):
+    async def test_chat_image_is_forbidden_with_pro_and_audio_stays_available(self):
         import io,wave
         payload={'kind':'image','client_id':str(uuid4()),'media_type':'image/png','content_base64':base64.b64encode(shared.picture()).decode()}
         path=self.path+'/messages/attachments'
-        r=await self.client.post(path,headers=self.headers('caregiver'),json=payload);self.assertEqual(r.status_code,402,r.text)
+        r=await self.client.post(path,headers=self.headers('caregiver'),json=payload);self.assertEqual(r.status_code,403,r.text)
         await self.grant()
-        r=await self.client.post(path,headers=self.headers('caregiver'),json=payload);self.assertEqual(r.status_code,201,r.text)
+        r=await self.client.post(path,headers=self.headers('caregiver'),json=payload);self.assertEqual(r.status_code,403,r.text)
         await self.grant(False)
         output=io.BytesIO()
         with wave.open(output,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(16000);w.writeframes(b'\x00\x00'*16000)

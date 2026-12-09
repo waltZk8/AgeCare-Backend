@@ -5,10 +5,10 @@ from app.core.exceptions import forbidden
 COMMON = {'profile.read', 'controls.read', 'mood.read', 'circle.read', 'assistant.read', 'clinical_photos.read'}
 MEDICATION_REMINDER_ROLES = (RoleType.CAREGIVER, RoleType.ELDER)
 ROLE_CAPABILITIES = {
-    RoleType.FAMILY: COMMON | {'clinical_photos.write', 'photos.read', 'photos.write', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.read', 'chat.write'},
-    RoleType.CAREGIVER: COMMON | {'clinical_photos.write', 'photos.read', 'photos.write', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.read', 'chat.write'},
+    RoleType.FAMILY: COMMON | {'clinical_photos.write', 'photos.read', 'photos.write', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.read', 'chat.write', 'chat.images.write'},
+    RoleType.CAREGIVER: COMMON | {'photos.read', 'controls.write', 'routine.read', 'routine.write', 'routine.status', 'chat.read', 'chat.write'},
     RoleType.DOCTOR: COMMON | {'controls.write', 'clinical_photos.write'},
-    RoleType.ELDER: COMMON | {'photos.read', 'routine.read', 'routine.status', 'chat.read', 'chat.write'},
+    RoleType.ELDER: COMMON | {'photos.read', 'routine.read', 'routine.status', 'chat.read', 'chat.write', 'chat.images.write'},
 }
 
 

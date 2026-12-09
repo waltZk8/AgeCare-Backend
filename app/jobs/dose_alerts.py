@@ -51,21 +51,21 @@ async def dispatch_pending(*, sessions=None, now=None, notify=None):
     now = now or datetime.now(timezone.utc)
     # A restart after alert creation still picks up its unattempted generic push.
     async with sessions() as db:
-        pending = list(await db.execute(select(DoseAlert.id, DoseAlert.patient_id).join(Patient).where(
+        pending = list(await db.execute(select(DoseAlert.id, DoseAlert.patient_id, DoseAlert.kind).join(Patient).where(
             Patient.archived_at.is_(None), DoseAlert.attended_at.is_(None), DoseAlert.push_attempted_at.is_(None))
             .order_by(DoseAlert.detected_at, DoseAlert.id).limit(200)))
     circles = set()
-    for ident, patient in pending:
+    for ident, patient, kind in pending:
         async with sessions() as db:
             claimed = await db.scalar(update(DoseAlert).where(DoseAlert.id == ident, DoseAlert.push_attempted_at.is_(None),
                 DoseAlert.attended_at.is_(None)).values(push_attempted_at=now).returning(DoseAlert.id))
             await db.commit()
         if claimed is not None:
-            circles.add(patient)
-    for patient in circles:
+            circles.add((patient, kind))
+    for patient, kind in circles:
         try:
             async with asyncio.timeout(20):
-                await notify(patient, None, 'dose_alerts.read')
+                await notify(patient, None, 'dose_alerts.read', kind)
         except Exception:
             log.warning('Dose alert push attempt failed')
 

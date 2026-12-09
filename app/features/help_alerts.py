@@ -17,6 +17,7 @@ from app.core.rate_limit import check_rate_limit, simple_rate_limit
 from app.features.auth.sessions import utc
 from app.features.circle_router import member
 from app.features.fcm import HELP_RING, active_sessions, deliver_mobile, get_sender
+from app.features.push_copy import actor_name, copy
 from app.models.enums import RoleType
 from app.models.mobile_notices import DeviceToken, HelpAlert
 from app.models.patient import Patient
@@ -146,7 +147,11 @@ async def request_help(patient_id: UUID, payload: HelpRequest, response: Respons
             raise forbidden()
         recipients = await _recipients(db, patient_id, user.id)
         locked.recipients = len(recipients)
-        locked.devices_accepted = await deliver_mobile(db, recipients, "help")
+        title = await actor_name(db, user.id, RoleType.ELDER)
+        name = await db.scalar(select(Patient.full_name).where(Patient.id == patient_id))
+        preview = copy(title, f'Pidió ayuda para {name}.' if name else 'Pidió ayuda.')
+        locked.devices_accepted = await deliver_mobile(
+            db, recipients, "help", payload_for=lambda _: preview)
         if locked.devices_accepted:
             locked.sent_at = datetime.now(timezone.utc)
         await db.commit()

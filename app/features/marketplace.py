@@ -179,7 +179,7 @@ async def start(payload: StartInput, response: Response, background_tasks:Backgr
             count=await db.scalar(select(func.count()).select_from(InquiryMessage).where(InquiryMessage.inquiry_id==existing.id))
             if count>=300:raise AppError(409,'MESSAGE_LIMIT','Esta consulta alcanzó el límite de mensajes del piloto.')
             db.add(InquiryMessage(inquiry_id=existing.id,author_id=user.id,client_id=payload.client_id,text=payload.text))
-            existing.version+=1;await db.commit();background_tasks.add_task(notify_user,existing.caregiver_id)
+            existing.version+=1;await db.commit();background_tasks.add_task(notify_user,existing.caregiver_id,'inquiry',inquiry_id=existing.id,actor_id=user.id)
         return {**inquiry_dto(existing),'existing':True,'message_saved':True}
     listing = await db.scalar(select(CaregiverListing).join(User, User.id == CaregiverListing.user_id).where(CaregiverListing.user_id == payload.caregiver_id, CaregiverListing.published.is_(True), User.email_verified.is_(True), User.profile_role == RoleType.CAREGIVER, *await family_visible(db, CaregiverListing.user_id)).with_for_update(of=CaregiverListing))
     if listing is None:
@@ -196,7 +196,7 @@ async def start(payload: StartInput, response: Response, background_tasks:Backgr
     db.add(InquiryMessage(inquiry_id=row.id, author_id=user.id, client_id=payload.client_id, text=payload.text))
     await db.commit()
     response.status_code = 201
-    background_tasks.add_task(notify_user,payload.caregiver_id)
+    background_tasks.add_task(notify_user,payload.caregiver_id,'inquiry',inquiry_id=row.id,actor_id=user.id)
     return {**inquiry_dto(row), 'existing':False,'message_saved':True}
 
 
@@ -238,7 +238,7 @@ async def send(inquiry_id: UUID, payload: MessageInput, background_tasks:Backgro
         row.status = 'responded'
     row.version += 1
     await db.commit()
-    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id)
+    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id,'inquiry',inquiry_id=row.id,actor_id=user.id)
     return {'message_id': message.id}
 
 
@@ -257,5 +257,5 @@ async def change_state(inquiry_id: UUID, payload: StateInput, background_tasks:B
     row.status = payload.status
     row.version += 1
     await db.commit()
-    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id)
+    background_tasks.add_task(notify_user,row.caregiver_id if row.family_id==user.id else row.family_id,'inquiry',inquiry_id=row.id,actor_id=user.id)
     return inquiry_dto(row)

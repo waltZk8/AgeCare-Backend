@@ -118,6 +118,17 @@ class ClinicalLogTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             self.assertIsNone(await db.scalar(select(ControlAttachment)))
 
+    async def test_caregiver_cannot_attach_to_own_text_record(self):
+        created = await self.create(role='caregiver')
+        self.assertEqual(created.status_code, 201, created.text)
+        record = created.json()['control_id']
+        result = await self.attach(record, role='caregiver')
+        self.assertEqual(result.status_code, 403, result.text)
+        listing = await self.client.get(self.path + f'/controls/{record}/attachments',
+                                        headers=self.headers('caregiver'))
+        self.assertEqual(listing.status_code, 200)
+        self.assertFalse(listing.json()['can_edit'])
+
     async def test_d2_false_types_macros_encryption_and_bomb(self):
         record=(await self.create()).json()['control_id']
         cases=[(b'fake','x.pdf'),(pdf(True),'x.pdf'),(pdf(),'x.doc'),(docx({'word/vbaProject.bin':b'fake'}),'x.docx'),

@@ -16,7 +16,7 @@ class PhotoCategoryMigrationTests(unittest.TestCase):
         scripts = ScriptDirectory.from_config(config)
         head = 'photo_categories_20261204'
         prior = 'help_response_20261203'
-        self.assertEqual(scripts.get_heads(), ['assistant_20261215'])
+        self.assertEqual(scripts.get_heads(), ['one_session_20261216'])
         self.assertEqual(scripts.get_revision(head).down_revision, prior)
         settings = get_settings().model_copy(update={'database_url': 'postgresql+asyncpg://localhost:1/offline_schema', 'database_ssl': False})
         with patch('app.core.config.get_settings', return_value=settings):

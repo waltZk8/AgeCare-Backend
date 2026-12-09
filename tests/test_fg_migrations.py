@@ -37,7 +37,7 @@ class FGMigrationTests(unittest.TestCase):
     def test_postgres_sql_single_head_and_order(self):
         output=StringIO();config=Config(output_buffer=output);config.set_main_option('script_location',str(ROOT/'alembic'))
         scripts=ScriptDirectory.from_config(config)
-        self.assertEqual(scripts.get_heads(),['assistant_20261215'])
+        self.assertEqual(scripts.get_heads(),['one_session_20261216'])
         self.assertEqual(scripts.get_revision('console_retry_20261206').down_revision,'clinical_log_20261205')
         self.assertEqual(scripts.get_revision('dose_alerts_20261207').down_revision,'console_retry_20261206')
         settings=get_settings().model_copy(update={'database_url':'postgresql+asyncpg://fixture:fixture@localhost:1/offline','database_ssl':False})

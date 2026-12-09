@@ -82,7 +82,7 @@ class ClinicalAlertTests(unittest.IsolatedAsyncioTestCase):
         await self.ingest(120)
         async with self.sessions() as db: notices=await feed(db,self.users['family'])
         titles=[x['title'] for x in notices if x['key'].startswith('dose:')]
-        self.assertEqual(titles,['Hay una alerta de cuidado para revisar'])
+        self.assertEqual(titles,['Hay un signo vital fuera de rango'])
 
     async def test_simulator_and_feature_disabled(self):
         with patch.dict('os.environ',{'WEARABLE_SIMULATOR_ENABLED':'true'}):

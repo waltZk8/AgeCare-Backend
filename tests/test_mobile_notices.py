@@ -53,14 +53,23 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await sender.send(client, "synthetic-token", "help"), "accepted")
             self.assertEqual(await sender.send(client, "synthetic-token", "activity_done"), "accepted")
             self.assertEqual(await sender.send(client, "synthetic-token", "update"), "accepted")
+            self.assertEqual(await sender.send(client, "synthetic-token", "chat",
+                                               {"group": "chat-fixture", "title": "Cuidadora Camila", "body": "hola"}), "accepted")
         self.assertEqual(len(oauth), 2)
         self.assertEqual(oauth[0]["scope"], fcm.SCOPE)
-        self.assertEqual(len(messages), 4)
+        self.assertEqual(len(messages), 5)
+        chat = messages[-1]
+        self.assertEqual(chat["data"], {"category": "chat", "group": "chat-fixture"})
+        self.assertEqual(chat["android"]["notification"]["tag"], "chat-fixture")
+        self.assertEqual(chat["android"]["notification"]["visibility"], "PRIVATE")
+        self.assertEqual(chat["notification"], {"title": "Cuidadora Camila", "body": "hola"})
+        self.assertEqual(chat["android"]["ttl"], "900s")
         self.assertEqual(messages[0]["data"], {"category": "help"})
         self.assertEqual(set(messages[0]["notification"]), {"title", "body"})
         for message in messages:
             self.assertEqual(message["android"]["priority"], "HIGH")
-            self.assertEqual(message["android"]["ttl"], "3600s")
+            if message is not chat:
+                self.assertEqual(message["android"]["ttl"], "3600s")
         self.assertEqual(messages[0]["android"]["notification"],
                          {"channel_id": fcm.HELP_CHANNEL, "visibility": "PRIVATE"})
 
@@ -231,6 +240,9 @@ class MobileNoticeApiTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.api("POST", url, "elder", json=data)
                 self.assertEqual(response.json(), {"recipients": 2, "devices_accepted": expected})
             self.assertEqual(sender.await_count, 2)
+            preview = sender.await_args.kwargs["payload_for"](None)
+            self.assertIn("Adulto mayor", preview["title"])
+            self.assertIn("Pidió ayuda", preview["body"])
             self.assertEqual(set(sender.await_args.args[1]), {self.users["family"], self.users["caregiver"]})
             for expected in (200, 200, 429):
                 response = await self.api("POST", url, "elder", json={"client_id": str(uuid4())})

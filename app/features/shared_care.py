@@ -21,7 +21,7 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden, not_found
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
-from app.core.capabilities import require_capability
+from app.core.capabilities import capabilities, require_capability
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.shared_care import CareControl, CirclePhoto, ControlAttachment, PhotoStorageLock
@@ -120,6 +120,7 @@ async def create_control(patient_id: UUID, payload: ControlInput, background_tas
     editable(membership)
     await db.scalar(select(Patient.id).where(Patient.id == patient_id).with_for_update())
     if document_request_id is not None:
+        require_capability(membership, 'clinical_photos.write')
         if payload.kind != 'exam':
             raise AppError(422, 'DOCUMENT_KIND_REQUIRED', 'El identificador se usa para registros de documentos.')
         existing = await db.get(CareControl, document_request_id)
@@ -146,7 +147,7 @@ async def create_control(patient_id: UUID, payload: ControlInput, background_tas
     await db.refresh(row)
     if row.kind == 'control':
         background_tasks.add_task(notify_agenda_changed, patient_id)
-    background_tasks.add_task(notify_members,patient_id,user.id,'controls.write')
+    background_tasks.add_task(notify_members,patient_id,user.id,'controls.read','control',resource_id=row.id)
     return await named_control(db, row, user, membership)
 
 
@@ -174,7 +175,7 @@ async def update_control(patient_id: UUID, control_id: UUID, payload: ControlUpd
     await db.commit()
     if was_control or row.kind == 'control':
         background_tasks.add_task(notify_agenda_changed, patient_id)
-    background_tasks.add_task(notify_members,patient_id,user.id,'controls.write')
+    background_tasks.add_task(notify_members,patient_id,user.id,'controls.read','control',resource_id=row.id)
     return await named_control(db, row, user, membership)
 
 
@@ -203,10 +204,8 @@ class PhotoInput(BaseModel):
 def photo_access(membership, category, *, write=False):
     if category == 'general':
         require_capability(membership, 'photos.write' if write else 'photos.read')
-    elif write:
-        editable(membership)
     else:
-        require_capability(membership, 'clinical_photos.read')
+        require_capability(membership, 'clinical_photos.write' if write else 'clinical_photos.read')
 
 
 def can_delete_photo(membership, photo, user):
@@ -252,7 +251,7 @@ async def photos(patient_id: UUID, response: Response, category: Literal['genera
                        'can_react': category=='general' and membership.role==RoleType.ELDER,
                        'can_delete': can_delete_photo(membership, row, user)} for row in rows],
             'photo_categories': True, 'category': category,
-            'can_upload': membership.role in (RoleType.FAMILY, RoleType.CAREGIVER) or (category == 'clinical' and membership.role == RoleType.DOCTOR)}
+            'can_upload': ('photos.write' if category == 'general' else 'clinical_photos.write') in capabilities(membership)}
 
 
 class HeartInput(BaseModel):
@@ -289,9 +288,6 @@ async def upload_photo(patient_id: UUID, request: Request, background_tasks:Back
     except (ValidationError, binascii.Error, ValueError):
         raise AppError(422, 'INVALID_PHOTO', 'Revisa la descripción y el formato de la foto.')
     photo_access(membership, payload.category, write=True)
-    if membership.role==RoleType.CAREGIVER and payload.category=='general':
-        from app.features.caregiver_plan import require_feature
-        await require_feature(db,user,'family_photos')
     if payload.control_id and payload.category != 'clinical':
         raise AppError(422, 'INVALID_PHOTO_CONTROL', 'Solo una foto clínica puede vincularse a un control.')
     if len(raw)>MAX_PHOTO_BYTES:
@@ -317,7 +313,8 @@ async def upload_photo(patient_id: UUID, request: Request, background_tasks:Back
                         category=payload.category, control_id=payload.control_id)
     db.add(photo)
     await db.commit()
-    background_tasks.add_task(notify_members,patient_id,user.id,'photos.read' if payload.category == 'general' else 'clinical_photos.read')
+    background_tasks.add_task(notify_members,patient_id,user.id,'photos.read' if payload.category == 'general' else 'clinical_photos.read',
+                              'memory' if payload.category == 'general' else 'clinical_photo', resource_id=photo.id)
     return {'photo_id': photo.id}
 
 

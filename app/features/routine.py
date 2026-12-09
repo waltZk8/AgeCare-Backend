@@ -194,7 +194,7 @@ async def create(patient_id: UUID, payload: ActivityCreate, background_tasks:Bac
     db.add(row)
     await db.commit()
     background_tasks.add_task(notify_agenda_changed, patient_id)
-    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
+    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read','routine',resource_id=row.id)
     return dto(row,membership,user)
 
 
@@ -219,7 +219,7 @@ async def edit(patient_id: UUID, activity_id: UUID, payload: ActivityEdit, backg
     row.version += 1
     await db.commit()
     background_tasks.add_task(notify_agenda_changed, patient_id)
-    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read')
+    background_tasks.add_task(notify_members,patient_id,user.id,'routine.read','routine',resource_id=row.id)
     return dto(row,membership,user)
 
 
@@ -238,7 +238,7 @@ async def change_status(patient_id: UUID, activity_id: UUID, payload: ActivitySt
     await db.commit()
     background_tasks.add_task(notify_agenda_changed, patient_id)
     background_tasks.add_task(notify_members, patient_id, user.id, 'routine.read',
-                              'activity_done' if payload.status == 'done' else 'update')
+                              'activity_done' if payload.status == 'done' else 'update', resource_id=row.id)
     return dto(row,membership,user)
 
 

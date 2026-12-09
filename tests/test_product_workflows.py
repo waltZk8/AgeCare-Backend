@@ -387,6 +387,76 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(valid.status_code,200,valid.text)
         self.assertEqual(valid.json()['user_id'],second.json()['user_id'])
 
+    async def test_articles_are_family_only(self):
+        for name in ('a', 'caregiver', 'doctor'):
+            reply = await self.client.get('/api/v1/console-feed/products',
+                                          headers=self.headers(name))
+            self.assertEqual(reply.status_code, 200 if name == 'a' else 403)
+
+    async def test_notice_snippet_and_bulk_read_remain_account_private(self):
+        path = f"/api/v1/patients/{self.patients['a'].id}/messages"
+        text = 'Mensaje QA ' + ('x' * 150)
+        posted = await self.client.post(path, headers=self.headers('a'),
+                                        json={'text': text, 'client_id': str(uuid4())})
+        self.assertEqual(posted.status_code, 201, posted.text)
+        async def feed(name):
+            response = await self.client.get('/api/v1/notifications', headers=self.headers(name))
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['items']
+        chat = [row for row in await feed('caregiver') if row['view'] == 'chat']
+        self.assertEqual(len(chat), 1)
+        self.assertEqual(chat[0]['body'], text[:119] + '…')
+        self.assertTrue(chat[0]['title'].endswith('(Familiar)'))
+        self.assertFalse(any(row['view'] == 'chat' for row in await feed('doctor')))
+        self.assertFalse(await feed('b'))
+        response = await self.client.post('/api/v1/notifications/read-all',
+                                          headers=self.headers('caregiver'))
+        self.assertEqual(response.json()['marked'], 1)
+        self.assertTrue((await feed('caregiver'))[0]['read'])
+        response = await self.client.post('/api/v1/notifications/read-all',
+                                          headers=self.headers('caregiver'))
+        self.assertEqual(response.json()['marked'], 0)
+
+    async def test_second_device_replaces_session_and_refresh_keeps_its_family(self):
+        credentials = {'email': 'a@example.com', 'password': 'Synthetic123!'}
+        first = (await self.client.post('/api/v1/auth/login', json=credentials)).json()
+        from datetime import datetime, timedelta, timezone
+        from uuid import UUID
+        from app.models.mobile_notices import DeviceToken, ReminderSyncCredential
+        from app.models.product import PushSubscription
+
+        old_family = UUID(first['session_id'])
+        user_id = self.users['a'].id
+        async with self.sessions() as db:
+            db.add_all([
+                DeviceToken(user_id=user_id, family_id=old_family, platform='android',
+                            token='device-fixture', token_hash='x' * 64),
+                ReminderSyncCredential(user_id=user_id, family_id=old_family,
+                                       token_hash='y' * 64,
+                                       expires_at=datetime.now(timezone.utc) + timedelta(days=1)),
+                PushSubscription(user_id=user_id, family_id=old_family,
+                                 endpoint='https://push.example.invalid/qa',
+                                 endpoint_hash='z' * 64, p256dh='fixture', auth='fixture'),
+            ])
+            await db.commit()
+        self.client.cookies.clear()
+        second = (await self.client.post('/api/v1/auth/login', json=credentials)).json()
+        self.assertNotEqual(first['session_id'], second['session_id'])
+        async with self.sessions() as db:
+            for model in (DeviceToken, ReminderSyncCredential, PushSubscription):
+                self.assertIsNone(await db.scalar(select(model).where(model.user_id == user_id)))
+        old = await self.client.get('/api/v1/users/me', headers={
+            'Authorization': 'Bearer ' + first['access_token']})
+        self.assertEqual(old.status_code, 401)
+        self.assertEqual(old.json()['error']['code'], 'SESSION_SUPERSEDED')
+        refresh = await self.client.post('/api/v1/auth/refresh',
+            json={'refresh_token': first['refresh_token']})
+        self.assertEqual(refresh.json()['error']['code'], 'SESSION_SUPERSEDED')
+        valid = await self.client.post('/api/v1/auth/refresh',
+            json={'refresh_token': second['refresh_token']})
+        self.assertEqual(valid.status_code, 200, valid.text)
+        self.assertEqual(valid.json()['session_id'], second['session_id'])
+
     async def test_logout_uses_bearer_family_and_preserves_a_different_cookie_session(self):
         first=await self.client.post('/api/v1/auth/login',json={'email':'a@example.com','password':'Synthetic123!'})
         self.client.cookies.clear()
@@ -442,6 +512,135 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         good=await self.client.post('/api/v1/invitations/accept',headers=self.headers('newcaregiver'),json={'token':token,'expected_patient_id':str(self.patients['a'].id)})
         self.assertEqual(good.status_code,200)
         self.assertEqual((await self.client.post('/api/v1/invitations/preview',headers=self.headers('newcaregiver'),json={'token':token})).status_code,400)
+
+    async def test_phone_push_chat_preview_permission_and_moderation(self):
+        from types import SimpleNamespace
+        from uuid import UUID
+        from datetime import datetime, timezone
+        from app.features.push import notify_members
+        from app.models.circle import CircleAttachment
+        from app.models.moderation import ModerationRemoval
+
+        async def publish(text):
+            result = await self.client.post(self.path + '/messages',
+                headers=self.headers('caregiver'), json={'text': text})
+            self.assertEqual(result.status_code, 201, result.text)
+            return UUID(result.json()['message_id'])
+
+        hello = await publish('hola')
+        clinical = await publish('Rosa tomó losartán 50 mg y su pulso es 104')
+        hidden = await publish('buenos días')
+        audio = await publish('Informe médico')
+        photo = await publish('Diagnóstico de hipertensión')
+        everyday = await publish('Ya almorzó,\nllego   a las 5')
+        long = await publish('a' * 200)
+        patient = self.patients['a'].id
+        async with self.sessions() as db:
+            db.add(ModerationRemoval(item_type='chat_message', item_id=hidden,
+                moderation_item_id=uuid4(), decided_at=datetime.now(timezone.utc)))
+            for item, kind in [(audio, 'audio'), (photo, 'image')]:
+                db.add(CircleAttachment(message_id=item, patient_id=patient, kind=kind,
+                    media_type='audio/wav' if kind == 'audio' else 'image/jpeg',
+                    size_bytes=1, content=b'x'))
+            await db.commit()
+
+        with (patch('app.features.push.AsyncSessionLocal', self.sessions),
+              patch('app.features.push.get_sender', return_value=object()),
+              patch('app.features.push.deliver_mobile', new_callable=AsyncMock) as delivery,
+              patch('app.features.push._notify_web', new_callable=AsyncMock)):
+            groups = set()
+            for item, expected in [
+                (hello, 'hola'), (clinical, 'Rosa tomó losartán 50 mg y su pulso es 104'),
+                (everyday, 'Ya almorzó, llego a las 5'), (long, 'a' * 119 + '…'),
+                (audio, 'Envió un mensaje de voz.'), (photo, 'Envió una foto.'),
+            ]:
+                await notify_members(patient, self.users['caregiver'].id, 'chat.read',
+                                     'chat', resource_id=item)
+                recipients = delivery.await_args.args[1]
+                self.assertIn(self.users['a'].id, recipients)
+                self.assertNotIn(self.users['doctor'].id, recipients)
+                self.assertNotIn(self.users['b'].id, recipients)
+                payload = delivery.await_args.kwargs['payload_for'](SimpleNamespace())
+                self.assertEqual(payload['title'], 'Cuenta caregiver (Cuidador/a)')
+                self.assertEqual(payload['body'], expected)
+                groups.add(payload['group'])
+            self.assertEqual(len(groups), 1)
+            delivery.reset_mock()
+            await notify_members(patient, self.users['caregiver'].id, 'chat.read',
+                                 'chat', resource_id=hidden)
+            delivery.assert_not_awaited()
+
+    async def test_phone_push_event_categories_use_names_without_record_values(self):
+        from app.features.push import notify_members, notify_user
+        from app.models.marketplace import CareInquiry
+        from app.models.shared_care import CareControl, CirclePhoto, ControlAttachment
+        from app.models.routine import RoutineActivity
+        from datetime import datetime, timezone
+
+        pid = self.patients['a'].id
+        family = self.users['a'].id
+        doctor = self.users['doctor'].id
+        caregiver = self.users['caregiver'].id
+        control = uuid4()
+        memory = uuid4()
+        clinical_photo = uuid4()
+        document = uuid4()
+        activity = uuid4()
+        inquiry = uuid4()
+        async with self.sessions() as db:
+            db.add_all([
+                CareControl(id=control, author_id=doctor, patient_id=pid,
+                            control_date=self.today, notes='valor clínico reservado'),
+                CirclePhoto(id=memory, patient_id=pid, author_id=family,
+                            caption='nota sensible', category='general', image=b'x'),
+                CirclePhoto(id=clinical_photo, patient_id=pid, author_id=doctor,
+                            caption='nota sensible', category='clinical', image=b'x'),
+                RoutineActivity(id=activity, patient_id=pid, author_id=family,
+                                client_id=uuid4(), title='nombre de medicamento',
+                                scheduled_at=datetime.now(timezone.utc)),
+                CareInquiry(id=inquiry, family_id=family, caregiver_id=caregiver),
+            ])
+            await db.flush()
+            db.add(ControlAttachment(id=document, control_id=control, patient_id=pid,
+                client_id=uuid4(), filename='diagnóstico.pdf', media_type='application/pdf',
+                byte_size=1, source_hash='x' * 64, content=b'x'))
+            await db.commit()
+
+        with (patch('app.features.push.AsyncSessionLocal', self.sessions),
+              patch('app.features.push.get_sender', return_value=object()),
+              patch('app.features.push.deliver_mobile', new_callable=AsyncMock) as delivery,
+              patch('app.features.push._notify_web', new_callable=AsyncMock)):
+            for category, actor, capability, resource, text in [
+                ('memory', family, 'photos.read', memory, 'Recuerdos'),
+                ('clinical_photo', doctor, 'clinical_photos.read', clinical_photo, 'foto clínica'),
+                ('document', doctor, 'controls.read', document, 'documento de salud'),
+                ('control', doctor, 'controls.read', control, 'bitácora'),
+                ('routine', family, 'routine.read', activity, 'rutina'),
+                ('activity_done', family, 'routine.read', activity, 'actividad como realizada'),
+                ('dose', None, 'dose_alerts.read', None, 'toma pendiente'),
+                ('vital', None, 'dose_alerts.read', None, 'signo fuera de rango'),
+                ('fall', None, 'dose_alerts.read', None, 'aviso de caída'),
+            ]:
+                await notify_members(pid, actor, capability, category, resource_id=resource)
+                args = delivery.await_args
+                self.assertNotIn(self.users['b'].id, args.args[1])
+                if category in ('dose', 'vital', 'fall'):
+                    self.assertIn(doctor, args.args[1])
+                if category == 'memory':
+                    self.assertNotIn(doctor, args.args[1])
+                payload = args.kwargs['payload_for'](None)
+                self.assertIn(text, payload['body'])
+                self.assertIn('Persona a', payload['body'])
+                self.assertNotRegex(payload['body'], 'medicamento|diagnóstico|reservado|sensible')
+                if actor == doctor:
+                    self.assertEqual(payload['title'], 'Cuenta doctor (Médico/a)')
+            await notify_user(caregiver, 'inquiry', inquiry_id=inquiry, actor_id=family)
+            self.assertEqual(delivery.await_args.kwargs['payload_for'](None), {
+                'title': 'Cuenta a (Familiar)', 'body': 'Actualizó una consulta del Marketplace.',
+            })
+            delivery.reset_mock()
+            await notify_user(doctor, 'inquiry', inquiry_id=inquiry, actor_id=family)
+            delivery.assert_not_awaited()
 
     async def test_doctor_is_excluded_from_chat_inbox_reads_and_push(self):
         from app.features.push import notify_members

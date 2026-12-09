@@ -38,7 +38,7 @@ class DoseAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.scan(self.now-timedelta(seconds=1)),0)
         self.assertEqual(await self.scan(),1)
         self.assertEqual(await self.scan(self.now+timedelta(minutes=20)),0)
-        self.push.assert_awaited_once_with(self.patient.id,None,'dose_alerts.read')
+        self.push.assert_awaited_once_with(self.patient.id,None,'dose_alerts.read','dose')
         alerts=await self.alerts();self.assertEqual(len(alerts),1)
         async with self.sessions() as db:
             dose=await db.get(ScheduledDose,alerts[0].dose_id)

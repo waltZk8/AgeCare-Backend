@@ -345,7 +345,7 @@ async def send(patient_id: UUID,payload: MessageRequest,background_tasks:Backgro
     db.add(message)
     await db.commit()
     await db.refresh(message)
-    background_tasks.add_task(notify_members,patient_id,user.id,'chat.read')
+    background_tasks.add_task(notify_members,patient_id,user.id,'chat.read','chat',resource_id=message.id)
     # Importación diferida: el asistente usa módulos que importan este router.
     from app.features.assistant_router import MENTION, reply_in_chat
     if MENTION.search(payload.text):

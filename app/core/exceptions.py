@@ -73,6 +73,10 @@ class AppError(Exception):
 # Endpoints): se exponen como funciones factory para lanzarlos con
 # `raise unauthorized()` desde cualquier dependencia o endpoint.
 # ---------------------------------------------------------------------------
+def session_superseded() -> AppError:
+    return AppError(401, "SESSION_SUPERSEDED", "Tu cuenta se abrió en otro dispositivo")
+
+
 def unauthorized(message: str = "Tu sesión expiró. Vuelve a iniciar sesión.") -> AppError:
     return AppError(status.HTTP_401_UNAUTHORIZED, "UNAUTHORIZED", message)
 
