@@ -3,14 +3,15 @@
 from asyncio import get_running_loop, timeout, timeout_at
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from fastapi import BackgroundTasks, APIRouter, Depends, Request, Response
-from sqlalchemy import select, update
+from pydantic import BaseModel
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import ClientDisconnect
 
@@ -22,7 +23,7 @@ from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
 from app.features.spike_client import (
     PROVIDER, SIGNATURE_HEADER, WEBHOOK_MAX_BYTES, Notification, Sample, SpikeClient,
-    decode_notifications, user_signature, valid_signature,
+    SLEEP_KIND, SLEEP_PHASES, SleepSession, decode_notifications, sleep_minutes, user_signature, valid_signature,
 )
 from app.models.enums import RoleType
 from app.models.patient import Patient
@@ -31,6 +32,8 @@ from app.models.user import User
 from app.models.vital import VitalReading
 
 SCOPE = "wearable_vitals"
+EXTENDED_SCOPE = "wearable_sleep_oxygen"
+EXTENDED_POLICY_VERSION = "spike-sleep-oxygen-v2"
 # La persona mayor lleva el reloj y consiente por sí misma.
 # Cada rol admitido indica si además exige ser titular de la ficha.
 WEARABLE_ACCESS = {RoleType.ELDER: False}
@@ -55,10 +58,10 @@ async def wearable_access(patient_id: UUID, db: AsyncSession, user: User, *, loc
     return membership
 
 
-async def open_consent(db: AsyncSession, patient_id: UUID) -> HealthConsent | None:
+async def open_consent(db: AsyncSession, patient_id: UUID, scope: str = SCOPE) -> HealthConsent | None:
     return await db.scalar(select(HealthConsent).where(
         HealthConsent.patient_id == patient_id,
-        HealthConsent.scope == SCOPE,
+        HealthConsent.scope == scope,
         HealthConsent.revoked_at.is_(None),
     ))
 
@@ -73,6 +76,10 @@ def current_policy(consent: HealthConsent | None, settings: Settings) -> bool:
 async def close_consent(db: AsyncSession, consent: HealthConsent):
     now = datetime.now(timezone.utc)
     consent.revoked_at = now
+    await db.execute(update(HealthConsent).where(
+        HealthConsent.patient_id == consent.patient_id, HealthConsent.scope == EXTENDED_SCOPE,
+        HealthConsent.revoked_at.is_(None),
+    ).values(revoked_at=now))
     await db.execute(update(WearableConnection).where(
         WearableConnection.consent_id == consent.id,
         WearableConnection.status.in_(("pending", "active")),
@@ -101,6 +108,41 @@ async def require_consent(db: AsyncSession, patient_id: UUID, settings: Settings
     if not current_policy(consent, settings):
         raise AppError(409, "CONSENT_REQUIRED", "Se requiere un consentimiento vigente.")
     return consent
+
+
+async def extended_consent(db: AsyncSession, patient_id: UUID):
+    consent = await open_consent(db, patient_id, EXTENDED_SCOPE)
+    return consent if consent and consent.policy_version == EXTENDED_POLICY_VERSION else None
+
+
+class ExtendedConsentInput(BaseModel):
+    policy_version: str
+
+
+@router.post(PATH + "/extended-consent", dependencies=[Depends(simple_rate_limit(10, 60))])
+async def grant_extended_consent(
+    patient_id: UUID,
+    payload: ExtendedConsentInput,
+    settings: Settings = Depends(provider_enabled),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    membership = await wearable_access(patient_id, db, user)
+    await require_consent(db, patient_id, settings)
+    if payload.policy_version != EXTENDED_POLICY_VERSION:
+        raise AppError(409, "CONSENT_REQUIRED", "Actualiza y revisa la autorización de sueño y oxígeno.")
+    current = await open_consent(db, patient_id, EXTENDED_SCOPE)
+    if current is None or current.policy_version != EXTENDED_POLICY_VERSION:
+        now = datetime.now(timezone.utc)
+        if current is not None:
+            current.revoked_at = now
+            await db.flush()
+        db.add(HealthConsent(
+            patient_id=patient_id, granted_by=user.id, granted_by_role=membership.role.value,
+            scope=EXTENDED_SCOPE, policy_version=EXTENDED_POLICY_VERSION, granted_at=now,
+        ))
+        await db.commit()
+    return {"consent": "granted", "policy_version": EXTENDED_POLICY_VERSION}
 
 
 @router.post(PATH + "/consent", dependencies=[Depends(simple_rate_limit(10, 60))])
@@ -184,6 +226,8 @@ async def connection_status(
     return {
         "status": state,
         "consent_granted": granted,
+        "extended_policy_version": EXTENDED_POLICY_VERSION,
+        "extended_consent_granted": granted and (await extended_consent(db, patient_id)) is not None,
         "last_sync_at": connection.last_sync_at if connection else None,
         "battery_pct": connection.battery_pct if connection else None,
     }
@@ -208,12 +252,14 @@ async def spike_connection(
     response: Response,
     connection: WearableConnection = Depends(authorized_connection),
     settings: Settings = Depends(provider_enabled),
+    db: AsyncSession = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "private, no-store"
     return {
         "application_id": settings.spike_app_id,
         "end_user_id": connection.provider_user_id,
         "signature": user_signature(settings, connection.provider_user_id),
+        **({"includes_sleep_oxygen": True} if await extended_consent(db, connection.patient_id) else {}),
     }
 
 
@@ -302,6 +348,52 @@ async def store_samples(
     return count
 
 
+async def store_sleeps(db: AsyncSession, connection: WearableConnection, sessions: list[SleepSession]) -> int:
+    inserted = 0
+    for session in sessions:
+        metrics = session.metrics or {}
+        duration = sleep_minutes(metrics.get(SLEEP_KIND)) or sleep_minutes(session.duration)
+        if duration is None:
+            continue
+        phases = {
+            phase: minutes for phase in SLEEP_PHASES
+            if (minutes := sleep_minutes(metrics.get(f"{SLEEP_KIND}_{phase}"), include_zero=True)) is not None
+        }
+        stage_totals = {}
+        for stage in session.stages or []:
+            phase = stage.get("stage")
+            minutes = sleep_minutes(stage.get("duration"), include_zero=True)
+            if phase in SLEEP_PHASES and minutes is not None:
+                stage_totals[phase] = stage_totals.get(phase, 0) + minutes
+        for phase, minutes in stage_totals.items():
+            if minutes <= 24 * 60:
+                phases.setdefault(phase, minutes)
+        end = as_utc(session.end_at_timestamp)
+        modified = as_utc(session.modified_at).isoformat() if session.modified_at else None
+        client_id = uuid5(NAMESPACE_URL, f"{connection.id}:sleep:{session.key}")
+        rows = (await db.scalars(select(VitalReading).where(
+            VitalReading.patient_id == connection.patient_id,
+            VitalReading.type == SLEEP_KIND, VitalReading.source == "wearable",
+            or_(VitalReading.client_id == client_id, VitalReading.measured_at == end),
+        ))).all()
+        # Si un cambio de hora colisiona con otra sesión existente, preserva ambas.
+        if len(rows) > 1:
+            continue
+        row = next(iter(rows), None)
+        previous = (row.meta or {}).get("sleep_modified_at") if row else None
+        if previous and (modified is None or modified < previous):
+            continue
+        if row is None:
+            row = VitalReading(patient_id=connection.patient_id, author_id=connection.linked_by,
+                               client_id=client_id, type=SLEEP_KIND, source="wearable", provider=PROVIDER)
+            db.add(row)
+            inserted += 1
+        row.value, row.unit, row.measured_at = duration, "min", end
+        row.meta = {"sleep_stages": phases, "sleep_modified_at": modified}
+        await db.flush()
+    return inserted
+
+
 async def activate_connection(db: AsyncSession, connection: WearableConnection, provider: str) -> bool:
     active = await db.scalar(select(WearableConnection.id).where(
         WearableConnection.patient_id == connection.patient_id, WearableConnection.status == "active",
@@ -329,7 +421,10 @@ async def sync(
         raise AppError(409, "WEARABLE_NOT_LINKED", "Inicia la vinculación de un wearable.")
 
     now = datetime.now(timezone.utc)
-    start = max(as_utc(consent.granted_at), as_utc(connection.linked_at), now - timedelta(hours=72))
+    earliest = max(as_utc(consent.granted_at), as_utc(connection.linked_at), now - timedelta(hours=72))
+    extension = await extended_consent(db, patient_id)
+    extension_id = extension.id if extension else None
+    start = earliest
     if connection.last_sync_at:
         start = max(start, as_utc(connection.last_sync_at) - timedelta(hours=24))
     user_id, connection_id = user.id, connection.id
@@ -339,8 +434,9 @@ async def sync(
 
     try:
         async with timeout_at(deadline), httpx.AsyncClient(trust_env=False, timeout=5) as http:
-            provider, samples = await SpikeClient(settings, http).pull_samples(
+            provider, samples, sleeps = await SpikeClient(settings, http).pull_samples(
                 provider_user_id, provider_slug, start, now,
+                extended_start=earliest if extension_id else None, deadline=deadline,
             )
     except TimeoutError:
         raise AppError(504, "PROVIDER_TIMEOUT", "Spike no respondió a tiempo.") from None
@@ -358,7 +454,20 @@ async def sync(
             if connection.status == "pending" and not await activate_connection(db, connection, provider):
                 raise AppError(409, "WEARABLE_NOT_LINKED", "La vinculación del wearable cambió. Vuelve a sincronizar.")
             new_alerts = set()
+            active_extension = await extended_consent(db, patient_id) if extension_id else None
+            extension_matches = active_extension is not None and active_extension.id == extension_id
+            if not extension_matches:
+                samples = [sample for sample in samples if sample.kind != "spo2"]
             inserted = await store_samples(db, connection, samples, new_alerts=new_alerts)
+            if extension_matches and sleeps:
+                try:
+                    async with db.begin_nested():
+                        sleep_inserted = await store_sleeps(db, connection, sleeps)
+                except IntegrityError:
+                    # El resto de la sincronización puede confirmarse aunque Spike corrija una sesión en conflicto.
+                    pass
+                else:
+                    inserted += sleep_inserted
             if connection.last_sync_at is None or as_utc(connection.last_sync_at) < now:
                 connection.last_sync_at = now
             status = connection.status
@@ -393,6 +502,8 @@ async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient
     if event.action != "read" or connection.status != "active" or not matches_provider:
         return "ignored"
 
+    if "spo2" in event.metrics and not await extended_consent(db, connection.patient_id):
+        event = event.model_copy(update={"metrics": [kind for kind in event.metrics if kind != "spo2"]})
     samples = await client.samples(event, max(as_utc(consent.granted_at), as_utc(connection.linked_at)))
     if samples:
         await store_samples(db, connection, samples, new_alerts=new_alerts)

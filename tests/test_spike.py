@@ -212,6 +212,8 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.pull_measured_at = None
         self.pull_oversize = None
         self.on_userinfo = None
+        self.sleep_payload = {}
+        self.sleep_status = 200
         if POSTGRES_DSN:
             url = make_url(POSTGRES_DSN)
             assert url.drivername == "postgresql+asyncpg" and url.host == "127.0.0.1"
@@ -307,6 +309,11 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             if self.on_userinfo is not None:
                 await self.on_userinfo()
             return httpx.Response(200, json={"integrated_providers": self.pull_providers})
+        if request.url.path.endswith("/queries/sleeps"):
+            assert request.url.params["providers"] == "garmin"
+            assert request.url.params["include_stages"] == "true"
+            assert date.fromisoformat(request.url.params["from_date"]) <= date.fromisoformat(request.url.params["to_date"])
+            return httpx.Response(self.sleep_status, json=self.sleep_payload)
         assert request.url.path.endswith("/" + TIMESERIES_PATH)
         if self.pull_measured_at is not None:
             assert request.method == "GET"
@@ -325,7 +332,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         stop = datetime.fromisoformat(params["to_timestamp"])
         assert params["providers"] == "garmin"
         metric = params["metric"]
-        assert metric in ("heartrate", "steps")
+        assert metric in ("heartrate", "steps", "spo2")
         if self.series_status != 200 and metric == "steps":
             return httpx.Response(self.series_status)
         if self.pull_oversize == "bytes" and stop - start > timedelta(hours=1):
@@ -345,8 +352,8 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(200, json={
             "metric": metric, ("from_timestamp" if metric == "steps" else "start_at"): base.isoformat(),
             "offsets": offsets, "durations": [0] * len(offsets),
-            "values": [self.sample_value if metric == "heartrate" else 360] * len(offsets),
-            "providers": ["garmin"], "unit": "bpm" if metric == "heartrate" else "count",
+            "values": [{"heartrate": self.sample_value, "steps": 360, "spo2": 97}[metric]] * len(offsets),
+            "providers": ["garmin"], "unit": {"heartrate": "bpm", "steps": "count", "spo2": "percentage"}[metric],
         })
 
     def headers(self, user="elder"):
@@ -484,6 +491,72 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({(item.type, item.unit, item.source) for item in readings},
                              {("heart_rate", "bpm", "wearable"), ("steps", "pasos", "wearable")})
         self.assertEqual(await self.counts(), (0, 2))
+        self.assertFalse(any(req.url.params.get("metric") == "spo2" or req.url.path.endswith("/sleeps")
+                             for req in self.outbound))
+
+    async def authorize_extended(self, role="elder"):
+        status = await self.client.get(self.path + "/status", headers=self.headers("elder"))
+        version = status.json().get("extended_policy_version")
+        return await self.client.post(self.path + "/extended-consent", headers=self.headers(role),
+                                      json={"policy_version": version})
+
+    async def test_extended_consent_uses_existing_link_and_sleep_correction_preserves_id(self):
+        row = await self.prepare_pull()
+        self.assertEqual((await self.authorize_extended("doctor")).status_code, 403)
+        self.assertEqual((await self.authorize_extended()).status_code, 200)
+        credentials = await self.client.post(self.path + "/spike-connection", headers=self.headers())
+        self.assertTrue(credentials.json()["includes_sleep_oxygen"])
+        self.assertEqual(credentials.json()["end_user_id"], row.provider_user_id)
+        start = self.pull_measured_at - timedelta(hours=8)
+        sleep = {
+            "start_at_timestamp": start.isoformat(), "end_at_timestamp": self.pull_measured_at.isoformat(),
+            "modified_at": self.pull_measured_at.isoformat(), "duration": 28_800_000,
+            "provider_slug": "garmin", "record_ids": ["record-1"],
+            "metrics": {"sleep_duration": 27_000_000, "sleep_duration_deep": 5_400_000},
+        }
+        self.sleep_payload = {"sleeps": [sleep]}
+        self.assertEqual((await self.sync()).json()["inserted"], 4)
+        latest_url = self.path.replace("/wearable", "/vitals/latest")
+        latest = (await self.client.get(latest_url, headers=self.headers())).json()["items"]
+        by_type = {item["type"]: item for item in latest}
+        self.assertEqual(by_type["spo2"]["value"], 97)
+        original = by_type["sleep_duration"]
+        self.assertEqual(original["value"], 450)
+        self.assertEqual(original["sleep_stages"], {"deep": 90})
+        sleep["end_at_timestamp"] = (self.pull_measured_at + timedelta(seconds=5)).isoformat()
+        sleep["modified_at"] = sleep["end_at_timestamp"]
+        sleep["metrics"] = {"sleep_duration": 28_800_000, "sleep_duration_rem": 3_600_000}
+        sleep["stages"] = [{"stage": "awake", "duration": 600_000}]
+        self.assertEqual((await self.sync()).json()["inserted"], 0)
+        history = (await self.client.get(latest_url.removesuffix("/latest"), headers=self.headers())).json()["items"]
+        sleeps = [item for item in history if item["type"].startswith("sleep")]
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(sleeps[0]["reading_id"], original["reading_id"])
+        self.assertEqual(sleeps[0]["value"], 480)
+        self.assertEqual(sleeps[0]["sleep_stages"], {"rem": 60, "awake": 10})
+        summary = (await self.client.get(latest_url.replace("/latest", "/summary"), headers=self.headers())).json()
+        self.assertEqual(len(summary["summary"]["sleep"]["days"]), 7)
+        self.assertEqual(summary["summary"]["sleep"]["days"][-1]["total"], 480)
+        from app.features.assistant_context import referenced_item, vital_readings
+        async with self.sessions() as db:
+            today = self.pull_measured_at.date()
+            signs = await vital_readings(db, self.patient.id, today - timedelta(days=1), today + timedelta(days=1))
+            self.assertTrue(any(sign.type == "spo2" for sign in signs))
+            self.assertFalse(any(sign.type.startswith("sleep") for sign in signs))
+            from uuid import UUID
+            self.assertIsNone(await referenced_item(
+                db, self.patient.id, {}, "vital", UUID(original["reading_id"]),
+            ))
+
+    async def test_sleep_failure_and_nullable_sleeps_do_not_block_legacy_metrics(self):
+        await self.prepare_pull()
+        self.assertEqual((await self.authorize_extended()).status_code, 200)
+        self.sleep_status = 503
+        self.assertEqual((await self.sync()).json()["inserted"], 3)
+        self.sleep_status = 200
+        for payload in ({}, {"sleeps": None}):
+            self.sleep_payload = payload
+            self.assertEqual((await self.sync()).json()["inserted"], 0)
 
     async def test_pull_no_provider_or_only_broken_leaves_link_pending(self):
         row = await self.prepare_pull()

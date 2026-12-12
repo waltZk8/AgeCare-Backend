@@ -16,6 +16,7 @@ from app.core.exceptions import AppError, forbidden
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
 from app.features.routine import SANTIAGO, UTC, utc
+from app.features.spike_client import SLEEP_KIND
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.user import User
@@ -24,6 +25,7 @@ from app.models.vital_threshold import VitalThreshold
 
 router = APIRouter(prefix="/patients/{patient_id}/vitals", tags=["vitals"])
 UNITS = {"heart_rate": "bpm", "spo2": "%", "steps": "pasos"}
+DISPLAY_TYPES = (*UNITS, SLEEP_KIND)
 MAX_SUMMARY_ROWS_PER_TYPE = 20_000
 MAX_CURVE_POINTS = 96
 STEP_SOURCES = ("wearable", "manual", "simulator")
@@ -66,6 +68,8 @@ def dto(row):
         "measured_at": utc(row.measured_at),
         "source": row.source,
         "clinical_verified": False,
+        **({"sleep_stages": (row.meta or {}).get("sleep_stages", {})}
+           if row.type == SLEEP_KIND else {}),
     }
 
 
@@ -194,21 +198,26 @@ async def latest_items(db, patient_id, limits):
     from app.features.clinical_alerts import outside_threshold
 
     items = []
-    for kind in UNITS:
-        row = await db.scalar(
-            select(VitalReading)
-            .where(VitalReading.patient_id == patient_id, VitalReading.type == kind)
-            .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc())
-            .limit(1)
-        )
+    for kind in DISPLAY_TYPES:
+        rows = (await db.scalars(select(VitalReading)
+                .where(VitalReading.patient_id == patient_id, VitalReading.type == kind)
+                .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc())
+                .limit(256 if kind == SLEEP_KIND else 1))).all()
+        row = next(iter(rows), None)
+        if row is not None and kind == SLEEP_KIND:
+            day = utc(row.measured_at).astimezone(SANTIAGO).date()
+            row = max(
+                (reading for reading in rows if utc(reading.measured_at).astimezone(SANTIAGO).date() == day),
+                key=lambda reading: reading.value,
+            )
         if row:
             items.append(dict(dto(row), out_of_range=outside_threshold(row.type, row.value, limits)))
     return items
 
 
-def day_summary(day, samples, *, is_steps, complete):
+def day_summary(day, samples, *, kind, complete):
     source = None
-    if is_steps and samples:
+    if kind == "steps" and samples:
         available = {row.source for row in samples}
         source = next((item for item in STEP_SOURCES if item in available), None)
         samples = [row for row in samples if row.source == source]
@@ -218,7 +227,10 @@ def day_summary(day, samples, *, is_steps, complete):
         "min": min(values) if values else None,
         "max": max(values) if values else None,
         "average": fmean(values) if values else None,
-        "total": sum(values) if is_steps and values else None,
+        "total": (
+            sum(values) if values and kind == "steps"
+            else max(values) if values and kind == SLEEP_KIND else None
+        ),
         "source": source if values else None,
         "complete": complete,
     }
@@ -253,7 +265,7 @@ async def summary(
     threshold = await db.get(VitalThreshold, patient_id)
     limits = effective_threshold_values(threshold)
     signs = {}
-    for kind in UNITS:
+    for kind in DISPLAY_TYPES:
         rows = (await db.scalars(
             select(VitalReading)
             .where(
@@ -272,11 +284,11 @@ async def summary(
             if len(rows) > MAX_SUMMARY_ROWS_PER_TYPE else None
         )
         daily = [
-            day_summary(day, by_day[day], is_steps=kind == "steps", complete=cutoff is None or day > cutoff)
+            day_summary(day, by_day[day], kind=kind, complete=cutoff is None or day > cutoff)
             for day in dates
         ]
         prefix = {"heart_rate": "heart", "spo2": "spo2"}.get(kind)
-        signs[kind] = {
+        signs["sleep" if kind == SLEEP_KIND else kind] = {
             "threshold": (
                 {"min": limits[f"{prefix}_min"], "max": limits[f"{prefix}_max"]}
                 if threshold is not None and prefix else None
@@ -307,7 +319,7 @@ async def readings(
     rows = list(
         await db.scalars(
             select(VitalReading)
-            .where(VitalReading.patient_id == patient_id)
+            .where(VitalReading.patient_id == patient_id, VitalReading.type.in_(DISPLAY_TYPES))
             .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc())
             .offset((page - 1) * 50)
             .limit(51)

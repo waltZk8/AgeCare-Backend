@@ -158,6 +158,7 @@ async def alerts(db, patient_id, allowed, start, end, limit=30):
 async def vital_readings(db, patient_id, start, end, limit=3000):
     return list(await db.scalars(select(VitalReading).where(
         VitalReading.patient_id == patient_id,
+        VitalReading.type.in_(tuple(UNITS)),
         VitalReading.measured_at >= day_start(start), VitalReading.measured_at < day_start(end))
         .order_by(VitalReading.measured_at.desc(), VitalReading.id).limit(limit)))
 
@@ -293,7 +294,8 @@ async def referenced_item(db, patient_id, allowed, kind, identifier):
     """El registro sobre el que se pregunta, solo si es de esta ficha y visible."""
     if kind == 'vital':
         row = await db.scalar(select(VitalReading).where(
-            VitalReading.id == identifier, VitalReading.patient_id == patient_id))
+            VitalReading.id == identifier, VitalReading.patient_id == patient_id,
+            VitalReading.type.in_(tuple(UNITS))))
         return (vital_entry(row), ref(kind, row.id, f'Signo {row.type}')) if row else None
     if kind == 'medication':
         row = await db.scalar(select(ScheduledDose).where(

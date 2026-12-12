@@ -3,7 +3,7 @@
 import hmac
 import json
 import logging
-from asyncio import CancelledError
+from asyncio import CancelledError, gather, get_running_loop, timeout_at
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -18,6 +18,7 @@ from pydantic import (
 
 from app.core.config import Settings
 from app.core.exceptions import AppError
+from app.features.routine import SANTIAGO
 
 PROVIDER = "spike"
 # VERIFICAR contra docs.spikeapi.com con cuenta real
@@ -25,6 +26,9 @@ PROVIDER = "spike"
 AUTH_PATH = "auth/hmac"
 USERINFO_PATH = "userinfo"
 TIMESERIES_PATH = "queries/timeseries"
+SLEEPS_PATH = "queries/sleeps"
+SLEEP_KIND = "sleep_duration"
+SLEEP_PHASES = ("deep", "light", "rem", "awake")
 SIGNATURE_HEADER = "X-Body-Signature"
 WEBHOOK_MAX_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 512 * 1024
@@ -131,6 +135,39 @@ class Sample(BaseModel):
     unit: str
     value: float
     measured_at: datetime
+
+
+class SleepSession(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    provider_slug: ProviderSlug
+    start_at_timestamp: ProviderDateTime
+    end_at_timestamp: ProviderDateTime
+    modified_at: ProviderDateTime | None = None
+    duration: object = None
+    metrics: dict[str, object] | None = None
+    stages: list[dict[str, object]] | None = Field(default=None, max_length=1024)
+    record_ids: list[OpaqueID] | None = Field(default=None, max_length=100)
+
+    @property
+    def key(self) -> str:
+        if self.record_ids:
+            return "|".join(sorted(set(self.record_ids)))
+        return self.start_at_timestamp.astimezone(timezone.utc).isoformat()
+
+
+class SleepList(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    sleeps: list[object] | None = Field(default=None, max_length=256)
+
+
+def sleep_minutes(raw: object, *, include_zero=False) -> float | None:
+    if (
+        type(raw) in (int, float)
+        and (0 if include_zero else 1) <= raw <= 24 * 60 * 60 * 1000
+    ):
+        return raw / 60_000
+    return None
 
 
 _notifications = TypeAdapter(Annotated[list[Notification], Field(min_length=1, max_length=100)])
@@ -293,7 +330,8 @@ class SpikeClient:
 
     async def pull_samples(
         self, provider_user_id: str, provider_slug: str | None, start: datetime, end: datetime,
-    ) -> tuple[str | None, list[Sample]]:
+        *, extended_start: datetime | None = None, deadline: float | None = None,
+    ) -> tuple[str | None, list[Sample], list[SleepSession]]:
         token, _ = await self._access_token(provider_user_id)
         data, status = await self._request("GET", USERINFO_PATH, headers={"Authorization": f"Bearer {token}"})
         try:
@@ -306,15 +344,65 @@ class SpikeClient:
             raise _upstream_error() from None
         selected = provider_slug or next(iter(providers), None)
         if selected not in providers:
-            return None, []
+            return None, [], []
 
+        samples = await self._pull_metrics(token, ("heartrate", "steps"), selected, start, end)
+        sleeps = []
+        if extended_start is not None and extended_start < end:
+            # Reserva tiempo para validar el consentimiento y escribir las series base.
+            loop = get_running_loop()
+            stop_at = min(deadline - 3, loop.time() + 4) if deadline is not None else loop.time() + 4
+            if stop_at > loop.time():
+                oxygen, sleeps = await gather(
+                    self._optional(self._pull_metrics(token, ("spo2",), selected, extended_start, end), stop_at),
+                    self._optional(self._sleep_series(token, selected, extended_start, end), stop_at),
+                )
+                samples.extend(oxygen)
+        return selected, samples, sleeps
+
+    async def _pull_metrics(self, token, metrics, provider, start, end):
         samples = []
         while start < end:
             stop = min(start.replace(microsecond=0) + timedelta(hours=24), end)
-            for metric in ("heartrate", "steps"):
-                samples.extend(await self._pull_series(token, metric, selected, start, stop))
+            for metric in metrics:
+                samples.extend(await self._pull_series(token, metric, provider, start, stop))
             start = stop
-        return selected, samples
+        return samples
+
+    @staticmethod
+    async def _optional(query, deadline):
+        try:
+            async with timeout_at(deadline):
+                return await query
+        except (AppError, TimeoutError):
+            return []
+
+    async def _sleep_series(self, token, provider, start, end) -> list[SleepSession]:
+        data, status = await self._request(
+            "GET", SLEEPS_PATH, headers={"Authorization": f"Bearer {token}"},
+            params={
+                "providers": provider,
+                "from_date": (start.astimezone(SANTIAGO).date() - timedelta(days=1)).isoformat(),
+                "to_date": end.astimezone(SANTIAGO).date().isoformat(),
+                "include_stages": "true",
+            },
+        )
+        try:
+            rows = SleepList.model_validate(data).sleeps or []
+        except ValidationError as exc:
+            _warn(SLEEPS_PATH, status, type(exc))
+            raise _upstream_error() from None
+        sessions = []
+        for raw in rows:
+            try:
+                row = SleepSession.model_validate(raw)
+            except ValidationError as exc:
+                _warn(SLEEPS_PATH, status, type(exc))
+                continue
+            if (row.provider_slug == provider and start <= row.end_at_timestamp <= end
+                    and row.start_at_timestamp < row.end_at_timestamp):
+                sessions.append(row)
+        return sessions
 
     async def _pull_series(self, token, metric, provider, start, end) -> list[Sample]:
         try:
