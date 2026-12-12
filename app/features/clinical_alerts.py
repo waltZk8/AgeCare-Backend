@@ -40,9 +40,12 @@ class ThresholdInput(BaseModel):
         return self
 
 
-async def threshold_values(db, patient_id):
-    row = await db.get(VitalThreshold, patient_id)
+def effective_threshold_values(row):
     return {key: getattr(row, key) for key in DEFAULTS} if row else dict(DEFAULTS)
+
+
+async def threshold_values(db, patient_id):
+    return effective_threshold_values(await db.get(VitalThreshold, patient_id))
 
 
 def outside_threshold(kind, value, limits):

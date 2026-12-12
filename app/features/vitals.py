@@ -1,6 +1,8 @@
 """Adaptador de ingesta del prototipo. La procedencia simulada nunca se oculta."""
 
-from datetime import datetime, timedelta
+from collections import defaultdict
+from datetime import datetime, time, timedelta
+from statistics import fmean
 from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
@@ -13,14 +15,18 @@ from app.core.database import get_db
 from app.core.exceptions import AppError, forbidden
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
-from app.features.routine import UTC, utc
+from app.features.routine import SANTIAGO, UTC, utc
 from app.models.enums import RoleType
 from app.models.patient import Patient
 from app.models.user import User
 from app.models.vital import VitalReading
+from app.models.vital_threshold import VitalThreshold
 
 router = APIRouter(prefix="/patients/{patient_id}/vitals", tags=["vitals"])
 UNITS = {"heart_rate": "bpm", "spo2": "%", "steps": "pasos"}
+MAX_SUMMARY_ROWS_PER_TYPE = 20_000
+MAX_CURVE_POINTS = 96
+STEP_SOURCES = ("wearable", "manual", "simulator")
 
 
 class Reading(BaseModel):
@@ -166,9 +172,27 @@ async def latest(
     user: User = Depends(get_current_user),
 ):
     membership = await member(db, patient_id, user)
-    from app.features.clinical_alerts import outside_threshold, threshold_values
+    from app.features.clinical_alerts import threshold_values
 
     limits = await threshold_values(db, patient_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "items": await latest_items(db, patient_id, limits),
+        "can_simulate": can_simulate(membership),
+        "spike_connected": False,
+        "wellbeing_status": None,
+    }
+
+
+def can_simulate(membership):
+    return WearableSimulatorSettings().wearable_simulator_enabled and membership.role in (
+        RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER,
+    )
+
+
+async def latest_items(db, patient_id, limits):
+    from app.features.clinical_alerts import outside_threshold
+
     items = []
     for kind in UNITS:
         row = await db.scalar(
@@ -179,13 +203,95 @@ async def latest(
         )
         if row:
             items.append(dict(dto(row), out_of_range=outside_threshold(row.type, row.value, limits)))
+    return items
+
+
+def day_summary(day, samples, *, is_steps, complete):
+    source = None
+    if is_steps and samples:
+        available = {row.source for row in samples}
+        source = next((item for item in STEP_SOURCES if item in available), None)
+        samples = [row for row in samples if row.source == source]
+    values = [row.value for row in samples] if complete else []
+    stats = {
+        "date": day,
+        "min": min(values) if values else None,
+        "max": max(values) if values else None,
+        "average": fmean(values) if values else None,
+        "total": sum(values) if is_steps and values else None,
+        "source": source if values else None,
+        "complete": complete,
+    }
+    return stats, samples
+
+
+def curve_points(rows):
+    if len(rows) > MAX_CURVE_POINTS:
+        rows = [rows[i * (len(rows) - 1) // (MAX_CURVE_POINTS - 1)] for i in range(MAX_CURVE_POINTS)]
+    return [
+        {"measured_at": utc(row.measured_at), "value": row.value, "source": row.source}
+        for row in rows
+    ]
+
+
+@router.get("/summary")
+async def summary(
+    patient_id: UUID,
+    response: Response,
+    days: int = Query(7, ge=1, le=7),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from app.features.clinical_alerts import effective_threshold_values
+
+    membership = await member(db, patient_id, user)
     response.headers["Cache-Control"] = "private, no-store"
+    now = datetime.now(UTC)
+    today = now.astimezone(SANTIAGO).date()
+    dates = [today - timedelta(days=i) for i in reversed(range(days))]
+    start = datetime.combine(dates[0], time.min, tzinfo=SANTIAGO).astimezone(UTC)
+    threshold = await db.get(VitalThreshold, patient_id)
+    limits = effective_threshold_values(threshold)
+    signs = {}
+    for kind in UNITS:
+        rows = (await db.scalars(
+            select(VitalReading)
+            .where(
+                VitalReading.patient_id == patient_id, VitalReading.type == kind,
+                VitalReading.measured_at >= start, VitalReading.measured_at <= now,
+            )
+            .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc())
+            .limit(MAX_SUMMARY_ROWS_PER_TYPE + 1)
+        )).all()
+        by_day = defaultdict(list)
+        for row in reversed(rows[:MAX_SUMMARY_ROWS_PER_TYPE]):
+            by_day[utc(row.measured_at).astimezone(SANTIAGO).date()].append(row)
+        # No presentar un día parcial como un total completo.
+        cutoff = (
+            utc(rows[MAX_SUMMARY_ROWS_PER_TYPE].measured_at).astimezone(SANTIAGO).date()
+            if len(rows) > MAX_SUMMARY_ROWS_PER_TYPE else None
+        )
+        daily = [
+            day_summary(day, by_day[day], is_steps=kind == "steps", complete=cutoff is None or day > cutoff)
+            for day in dates
+        ]
+        prefix = {"heart_rate": "heart", "spo2": "spo2"}.get(kind)
+        signs[kind] = {
+            "threshold": (
+                {"min": limits[f"{prefix}_min"], "max": limits[f"{prefix}_max"]}
+                if threshold is not None and prefix else None
+            ),
+            "days": [stats for stats, _ in daily],
+            "today_samples": curve_points(daily[-1][1]) if daily[-1][0]["complete"] else [],
+            "has_simulated": any(
+                stats["complete"] and any(row.source == "simulator" for row in samples)
+                for stats, samples in daily
+            ),
+        }
     return {
-        "items": items,
-        "can_simulate": WearableSimulatorSettings().wearable_simulator_enabled
-        and membership.role in (RoleType.FAMILY, RoleType.CAREGIVER, RoleType.ELDER),
-        "spike_connected": False,
-        "wellbeing_status": None,
+        "items": await latest_items(db, patient_id, limits),
+        "summary": signs,
+        "can_simulate": can_simulate(membership),
     }
 
 
