@@ -270,15 +270,23 @@ class SpikeClient:
         samples = []
         for metric in metrics:
             data, status = await self._series(token, metric, event.provider_slug, start, end)
-            samples.extend(self._normalize_series(data, metric, event.provider_slug, start, end, status=status))
+            samples.extend(self._normalize_series(
+                data, metric, event.provider_slug, start, end, discard_outside=True, status=status,
+            ))
         return samples
 
     async def _series(self, token, metric, provider, start, end, *, split_oversize=False):
+        start = start.astimezone(timezone.utc).replace(microsecond=0)
+        end = end.astimezone(timezone.utc)
+        # Redondea hacia afuera. La validación conserva la ventana original.
+        if end.microsecond:
+            end = end.replace(microsecond=0) + timedelta(seconds=1)
         return await self._request(
             "GET", TIMESERIES_PATH, headers={"Authorization": f"Bearer {token}"},
             params={
                 "metric": metric, "providers": provider,
-                "from_timestamp": start.isoformat(), "to_timestamp": end.isoformat(),
+                "from_timestamp": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "to_timestamp": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
             split_oversize=split_oversize,
         )
@@ -302,7 +310,7 @@ class SpikeClient:
 
         samples = []
         while start < end:
-            stop = min(start + timedelta(hours=24), end)
+            stop = min(start.replace(microsecond=0) + timedelta(hours=24), end)
             for metric in ("heartrate", "steps"):
                 samples.extend(await self._pull_series(token, metric, selected, start, stop))
             start = stop

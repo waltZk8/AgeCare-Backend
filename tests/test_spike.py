@@ -131,6 +131,21 @@ def test_spike_accepts_sparse_empty_timeseries_response():
 
 
 @pytest.mark.asyncio
+async def test_spike_timeseries_sends_whole_seconds_in_utc():
+    def mock(request):
+        assert request.url.path.endswith(TIMESERIES_PATH)
+        assert request.url.params["from_timestamp"] == "2026-12-12T13:00:00Z"
+        assert request.url.params["to_timestamp"] == "2026-12-12T13:00:01Z"
+        return httpx.Response(200, json={})
+
+    start = datetime.fromisoformat("2026-12-12T10:00:00.123456-03:00")
+    async with CLIENT(transport=httpx.MockTransport(mock)) as http:
+        await SpikeClient(configuration(), http)._series(
+            "fixture", "heartrate", "garmin", start, start + timedelta(milliseconds=1),
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("failure", "warning"), [
     ("http", "auth/hmac 503 HTTPStatusError"),
     ("transport", "userinfo ConnectError"),
