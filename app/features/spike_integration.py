@@ -1,7 +1,7 @@
 """Autorización, consentimiento e ingesta de wearables de AgeCare."""
 
-from asyncio import timeout
-from datetime import datetime, timezone
+from asyncio import get_running_loop, timeout, timeout_at
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -21,7 +21,7 @@ from app.core.exceptions import AppError, forbidden
 from app.core.rate_limit import simple_rate_limit
 from app.features.circle_router import member
 from app.features.spike_client import (
-    PROVIDER, SIGNATURE_HEADER, WEBHOOK_MAX_BYTES, Notification, SpikeClient,
+    PROVIDER, SIGNATURE_HEADER, WEBHOOK_MAX_BYTES, Notification, Sample, SpikeClient,
     decode_notifications, user_signature, valid_signature,
 )
 from app.models.enums import RoleType
@@ -47,8 +47,8 @@ async def provider_enabled() -> Settings:
 router = APIRouter(tags=["wearables"], dependencies=[Depends(provider_enabled)])
 
 
-async def wearable_access(patient_id: UUID, db: AsyncSession, user: User):
-    membership = await member(db, patient_id, user, lock=True)
+async def wearable_access(patient_id: UUID, db: AsyncSession, user: User, *, lock=True):
+    membership = await member(db, patient_id, user, lock=lock)
     requires_owner = WEARABLE_ACCESS.get(membership.role)
     if requires_owner is None or (requires_owner and not membership.is_owner):
         raise forbidden()
@@ -273,34 +273,13 @@ def as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient, now: datetime, *, new_alerts=None):
-    if event.action == "ignore":
-        return "ignored"
-    connection = await connection_for_event(db, event)
-    if connection is None or connection.status == "revoked" or event.timestamp < as_utc(connection.linked_at):
-        return "ignored"
-    consent = await db.get(HealthConsent, connection.consent_id)
-    if not current_policy(consent, client.settings):
-        return "ignored"
-    # Una conexión AgeCare se vincula al primer proveedor confirmado para el ID opaco.
-    if connection.status == "pending" and event.action == "activate":
-        active = await db.scalar(select(WearableConnection.id).where(
-            WearableConnection.patient_id == connection.patient_id, WearableConnection.status == "active",
-        ).limit(1))
-        if active is None:
-            connection.status = "active"
-            connection.provider_slug = event.provider_slug
-            return "processed"
-    matches_provider = connection.provider_slug == event.provider_slug
-    if event.action == "revoke" and (matches_provider or connection.status == "pending"):
-        connection.status = "revoked"
-        connection.revoked_at = now
-        return "processed"
-    if event.action != "read" or connection.status != "active" or not matches_provider:
-        return "ignored"
+async def store_samples(
+    db: AsyncSession, connection: WearableConnection, samples: list[Sample], *, new_alerts=None,
+) -> int:
+    from app.features.clinical_alerts import alert_for_reading
 
-    samples = await client.samples(event, max(as_utc(consent.granted_at), as_utc(connection.linked_at)))
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    count = 0
     # Escritura acotada y por lotes. Una repetición conserva la primera muestra.
     for start in range(0, len(samples), 500):
         rows = [
@@ -312,15 +291,111 @@ async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient
             )
             for sample in samples[start:start + 500]
         ]
-        from app.features.clinical_alerts import alert_for_reading
         inserted = await db.execute(insert(VitalReading.__table__).values(rows).on_conflict_do_nothing(
             index_elements=["patient_id", "type", "measured_at", "source"],
         ).returning(VitalReading.id, VitalReading.patient_id, VitalReading.type,
                     VitalReading.value, VitalReading.source))
         for row in inserted.mappings():
+            count += 1
             if await alert_for_reading(db, SimpleNamespace(**row)) and new_alerts is not None:
                 new_alerts.add(row["patient_id"])
+    return count
+
+
+async def activate_connection(db: AsyncSession, connection: WearableConnection, provider: str) -> bool:
+    active = await db.scalar(select(WearableConnection.id).where(
+        WearableConnection.patient_id == connection.patient_id, WearableConnection.status == "active",
+    ).limit(1))
+    if active is not None:
+        return False
+    connection.status = "active"
+    connection.provider_slug = provider
+    return True
+
+
+@router.post(PATH + "/sync", dependencies=[Depends(simple_rate_limit(3, 60))])
+async def sync(
+    patient_id: UUID,
+    tasks: BackgroundTasks,
+    settings: Settings = Depends(provider_enabled),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    deadline = get_running_loop().time() + 20
+    await wearable_access(patient_id, db, user, lock=False)
+    consent = await require_consent(db, patient_id, settings)
+    connection = await open_connection(db, patient_id, consent.id)
+    if connection is None:
+        raise AppError(409, "WEARABLE_NOT_LINKED", "Inicia la vinculación de un wearable.")
+
+    now = datetime.now(timezone.utc)
+    start = max(as_utc(consent.granted_at), as_utc(connection.linked_at), now - timedelta(hours=72))
+    if connection.last_sync_at:
+        start = max(start, as_utc(connection.last_sync_at) - timedelta(hours=24))
+    user_id, connection_id = user.id, connection.id
+    provider_user_id, provider_slug = connection.provider_user_id, connection.provider_slug
+    # Libera la sesión de lectura antes del tráfico externo. No toma el bloqueo de la ficha aún.
+    await db.rollback()
+
+    try:
+        async with timeout_at(deadline), httpx.AsyncClient(trust_env=False, timeout=5) as http:
+            provider, samples = await SpikeClient(settings, http).pull_samples(
+                provider_user_id, provider_slug, start, now,
+            )
+    except TimeoutError:
+        raise AppError(504, "PROVIDER_TIMEOUT", "Spike no respondió a tiempo.") from None
+
+    try:
+        async with timeout_at(deadline):
+            current_user = await db.get(User, user_id)
+            if current_user is None:
+                raise forbidden()
+            connection = await authorized_connection(patient_id, settings, db, current_user)
+            if connection.id != connection_id or (provider and connection.provider_slug not in (None, provider)):
+                raise AppError(409, "WEARABLE_NOT_LINKED", "La vinculación del wearable cambió. Vuelve a sincronizar.")
+            if provider is None:
+                return {"status": connection.status, "inserted": 0}
+            if connection.status == "pending" and not await activate_connection(db, connection, provider):
+                raise AppError(409, "WEARABLE_NOT_LINKED", "La vinculación del wearable cambió. Vuelve a sincronizar.")
+            new_alerts = set()
+            inserted = await store_samples(db, connection, samples, new_alerts=new_alerts)
+            if connection.last_sync_at is None or as_utc(connection.last_sync_at) < now:
+                connection.last_sync_at = now
+            status = connection.status
+            await db.commit()
+    except (TimeoutError, SQLAlchemyError):
+        # Los parámetros de la escritura pueden incluir valores de salud.
+        raise AppError(503, "PROVIDER_INGEST_UNAVAILABLE", "La sincronización del reloj no está disponible.") from None
+    if new_alerts:
+        from app.jobs.dose_alerts import dispatch_pending
+        tasks.add_task(dispatch_pending)
+    return {"status": status, "inserted": inserted}
+
+
+async def apply_event(db: AsyncSession, event: Notification, client: SpikeClient, now: datetime, *, new_alerts=None):
+    if event.action == "ignore":
+        return "ignored"
+    connection = await connection_for_event(db, event)
+    if connection is None or connection.status == "revoked" or event.timestamp < as_utc(connection.linked_at):
+        return "ignored"
+    consent = await db.get(HealthConsent, connection.consent_id)
+    if not current_policy(consent, client.settings):
+        return "ignored"
+    # Una conexión AgeCare se vincula al primer proveedor confirmado para el ID opaco.
+    if connection.status == "pending" and event.action == "activate":
+        if await activate_connection(db, connection, event.provider_slug):
+            return "processed"
+    matches_provider = connection.provider_slug == event.provider_slug
+    if event.action == "revoke" and (matches_provider or connection.status == "pending"):
+        connection.status = "revoked"
+        connection.revoked_at = now
+        return "processed"
+    if event.action != "read" or connection.status != "active" or not matches_provider:
+        return "ignored"
+
+    samples = await client.samples(event, max(as_utc(consent.granted_at), as_utc(connection.linked_at)))
     if samples:
+        await store_samples(db, connection, samples, new_alerts=new_alerts)
         connection.last_sync_at = now
     return "processed" if samples else "ignored"
 

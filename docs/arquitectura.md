@@ -8,7 +8,8 @@ flowchart LR
     B --> E[NVIDIA]
     B --> F[FCM]
     B --> G[Spike]
-    G -->|Webhook firmado| B
+    G -->|Lecturas consultadas| B
+    G -.->|Webhook firmado opcional| B
     B --> H[Ingesta de noticias]
     H --> I[Fuentes RSS]
     H --> J[Gemini]
@@ -26,7 +27,7 @@ flowchart LR
 | NVIDIA | Genera respuestas del asistente cuando la consulta requiere el modelo y el proveedor está configurado. [Asistente](modulos/asistente.md) |
 | Gemini y RSS | La ingesta opcional lee fuentes RSS y usa Gemini para la evaluación editorial y el procesamiento de noticias. [Noticias](news_gemini.md) |
 | FCM | Envía avisos genéricos a dispositivos Android registrados cuando el servidor tiene una cuenta de servicio válida. [Avisos](modulos/avisos.md) |
-| Spike | Gestiona vinculación, consentimiento e ingesta mediante webhooks firmados cuando se habilita la integración. [Spike](spike.md) |
+| Spike | Gestiona vinculación, consentimiento e ingesta por consulta. Los webhooks firmados son opcionales. [Spike](spike.md) |
 
 El asistente consulta el círculo autorizado. Puede responder algunas preguntas directamente con registros. Cuando usa NVIDIA, prepara un contexto acotado con datos de ficha, hasta diez controles próximos y diez pasados, y hasta veinte actividades si el rol permite leer rutina. Según la consulta y los datos disponibles, incluye una proyección de miembros, planes, tomas, ánimo y signos. La ayuda de uso de la app emplea un contexto sin datos de la ficha. El asistente carece de herramientas para escribir registros y su respuesta no sustituye una evaluación clínica. [Selección de contexto](../app/features/assistant_router.py) · [Proyección del círculo](../app/features/assistant_context.py)
 

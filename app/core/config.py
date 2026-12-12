@@ -121,8 +121,6 @@ class Settings(WearableSimulatorSettings):
             missing.append("SPIKE_APP_ID")
         if len(self.spike_api_key.get_secret_value().strip()) < 16:
             missing.append("SPIKE_API_KEY (mínimo 16 caracteres)")
-        if len(self.spike_webhook_secret.get_secret_value().strip()) < 32:
-            missing.append("SPIKE_WEBHOOK_SECRET (mínimo 32 caracteres)")
         try:
             url = HttpUrl(self.spike_api_base_url)
             secure_url = url.scheme == "https" and not (

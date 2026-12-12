@@ -24,7 +24,7 @@ from app.core.rate_limit import _hits
 from app.core.security import create_access_token
 from app.features import spike_integration
 from app.core.exceptions import AppError
-from app.features.spike_client import AUTH_PATH, TIMESERIES_PATH, WEBHOOK_MAX_BYTES, SpikeClient
+from app.features.spike_client import AUTH_PATH, TIMESERIES_PATH, USERINFO_PATH, WEBHOOK_MAX_BYTES, SpikeClient
 from app.main import app
 from app.models.enums import RoleType
 from app.models.patient import Patient
@@ -59,7 +59,6 @@ def configuration(**overrides):
     [
         ({"spike_app_id": ""}, "SPIKE_APP_ID"),
         ({"spike_api_key": "fixture-short"}, "SPIKE_API_KEY"),
-        ({"spike_webhook_secret": "fixture-short"}, "SPIKE_WEBHOOK_SECRET"),
         ({"spike_api_base_url": "http://example.test/v3"}, "SPIKE_API_BASE_URL"),
         ({"spike_api_base_url": "https://user:placeholder@example.test"}, "SPIKE_API_BASE_URL"),
         ({"spike_api_base_url": ""}, "SPIKE_API_BASE_URL"),
@@ -138,6 +137,10 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.token_subject = None
         self.webhook_event = None
         self.series_status = 200
+        self.pull_providers = None
+        self.pull_measured_at = None
+        self.pull_oversize = None
+        self.on_userinfo = None
         if POSTGRES_DSN:
             url = make_url(POSTGRES_DSN)
             assert url.drivername == "postgresql+asyncpg" and url.host == "127.0.0.1"
@@ -215,7 +218,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
     def spike_http(self, **kwargs):
         return CLIENT(transport=httpx.MockTransport(self.mock_spike), **kwargs)
 
-    def mock_spike(self, request):
+    async def mock_spike(self, request):
         self.outbound.append(request)
         assert request.url.host == "spike.example.test"
         if request.url.path.endswith("/" + AUTH_PATH):
@@ -227,14 +230,52 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             if self.send_expiry:
                 claims["exp"] = int(datetime.now(NOW).timestamp()) + 120
             return httpx.Response(200, json={"access_token": jwt.encode(claims, FIXTURE["jwt_secret"])})
-        assert request.url.path.endswith("/" + TIMESERIES_PATH)
         assert request.headers["Authorization"].startswith("Bearer ")
+        if request.url.path.endswith("/" + USERINFO_PATH):
+            assert request.method == "GET"
+            if self.on_userinfo is not None:
+                await self.on_userinfo()
+            return httpx.Response(200, json={"integrated_providers": self.pull_providers})
+        assert request.url.path.endswith("/" + TIMESERIES_PATH)
+        if self.pull_measured_at is not None:
+            assert request.method == "GET"
+            return self.pull_series(request)
         assert request.url.params["providers"] == "garmin"
         assert request.url.params["metric"] == "heartrate"
         return httpx.Response(self.series_status, json={
             "metric": "heartrate", "start_at": self.webhook_event["earliest_record_start_at"],
             "offsets": [0], "durations": [0], "values": [self.sample_value],
             "providers": ["garmin"], "unit": self.sample_unit,
+        })
+
+    def pull_series(self, request):
+        params = request.url.params
+        start = datetime.fromisoformat(params["from_timestamp"])
+        stop = datetime.fromisoformat(params["to_timestamp"])
+        assert params["providers"] == "garmin"
+        metric = params["metric"]
+        assert metric in ("heartrate", "steps")
+        if self.series_status != 200 and metric == "steps":
+            return httpx.Response(self.series_status)
+        if self.pull_oversize == "bytes" and stop - start > timedelta(hours=1):
+            return httpx.Response(200, content=b" " * (512 * 1024 + 1))
+        if self.pull_oversize == "count" and stop - start > timedelta(hours=1):
+            return httpx.Response(200, json={
+                "metric": metric, "from_timestamp": start.isoformat(),
+                "offsets": [0] * 4097, "durations": [0] * 4097, "values": [80] * 4097,
+            })
+        # Utiliza una fecha base estable al repetir ventanas con distintos límites.
+        base = self.pull_measured_at
+        first = int((start - base).total_seconds() * 1000) - 1
+        last = int((stop - base).total_seconds() * 1000) + 1
+        offsets = [first, last, 10**18]
+        if start <= base < stop:
+            offsets.insert(1, 0)
+        return httpx.Response(200, json={
+            "metric": metric, ("from_timestamp" if metric == "steps" else "start_at"): base.isoformat(),
+            "offsets": offsets, "durations": [0] * len(offsets),
+            "values": [self.sample_value if metric == "heartrate" else 360] * len(offsets),
+            "providers": ["garmin"], "unit": "bpm" if metric == "heartrate" else "count",
         })
 
     def headers(self, user="elder"):
@@ -337,6 +378,121 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.webhook(self.payload(row.provider_user_id))).status_code, 200)
         self.assertEqual((await self.counts())[1], 0)
 
+    async def prepare_pull(self):
+        self.settings = configuration(spike_webhook_secret="")
+        row = await self.begin(activate=False)
+        self.pull_providers = [
+            {"provider_slug": "fitbit", "is_integration_broken": True},
+            {"provider_slug": "garmin", "is_integration_broken": False},
+        ]
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            connection.linked_at -= timedelta(minutes=2)
+            consent = await db.get(HealthConsent, connection.consent_id)
+            consent.granted_at -= timedelta(minutes=2)
+            self.pull_measured_at = spike_integration.as_utc(connection.linked_at) + timedelta(seconds=30)
+            await db.commit()
+        return row
+
+    async def sync(self, user="elder"):
+        return await self.client.post(self.path + "/sync", headers=self.headers(user))
+
+    async def test_pull_activates_and_deduplicates_both_metrics_without_webhook(self):
+        row = await self.prepare_pull()
+        response = await self.sync()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"status": "active", "inserted": 2})
+        self.assertEqual((await self.sync()).json(), {"status": "active", "inserted": 0})
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            self.assertEqual(connection.provider_slug, "garmin")
+            self.assertIsNotNone(connection.last_sync_at)
+            readings = (await db.scalars(select(VitalReading).where(
+                VitalReading.patient_id == self.patient.id,
+            ))).all()
+            self.assertEqual({(item.type, item.unit, item.source) for item in readings},
+                             {("heart_rate", "bpm", "wearable"), ("steps", "pasos", "wearable")})
+        self.assertEqual(await self.counts(), (0, 2))
+
+    async def test_pull_no_provider_or_only_broken_leaves_link_pending(self):
+        row = await self.prepare_pull()
+        for providers in (None, [], self.pull_providers[:1]):
+            self.pull_providers = providers
+            self.assertEqual((await self.sync()).json(), {"status": "pending", "inserted": 0})
+        self.assertEqual(len(self.outbound), 6)
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            self.assertIsNone(connection.last_sync_at)
+            self.assertIsNone(connection.provider_slug)
+        self.assertEqual(await self.counts(), (0, 0))
+
+    async def test_pull_rechecks_consent_revoked_during_userinfo(self):
+        row = await self.prepare_pull()
+
+        async def revoke():
+            response = await self.client.delete(self.path + "/consent", headers=self.headers())
+            self.assertEqual(response.status_code, 204, response.text)
+
+        self.on_userinfo = revoke
+        response = await self.sync()
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("CONSENT_REQUIRED", response.text)
+        self.assertEqual(await self.counts(), (0, 0))
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            self.assertEqual(connection.status, "revoked")
+            self.assertIsNone(connection.last_sync_at)
+
+    async def test_pull_error_preserves_connection_and_does_not_keep_partial_series(self):
+        row = await self.prepare_pull()
+        self.series_status = 502
+        response = await self.sync()
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertIn("PROVIDER_RESPONSE_INVALID", response.text)
+        self.assertEqual(await self.counts(), (0, 0))
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            self.assertEqual(connection.status, "pending")
+            self.assertIsNone(connection.last_sync_at)
+
+    async def test_pull_role_cross_circle_and_rate_limit(self):
+        await self.prepare_pull()
+        self.assertEqual((await self.sync("doctor")).status_code, 403)
+        self.assertEqual((await self.sync("owner")).status_code, 403)
+        foreign = await self.client.post(
+            f"/api/v1/patients/{self.other_patient.id}/wearable/sync", headers=self.headers(),
+        )
+        self.assertEqual(foreign.status_code, 403)
+        self.assertEqual((await self.sync()).status_code, 429)
+        self.assertFalse(self.outbound)
+
+    async def test_pull_caps_window_and_splits_series_by_bytes_and_values(self):
+        row = await self.prepare_pull()
+        now = datetime.now(NOW)
+        async with self.sessions() as db:
+            connection = await db.get(WearableConnection, row.id)
+            connection.linked_at = now - timedelta(days=8)
+            connection.last_sync_at = now - timedelta(days=5)
+            consent = await db.get(HealthConsent, connection.consent_id)
+            consent.granted_at = now - timedelta(days=9)
+            await db.commit()
+        self.pull_measured_at = now - timedelta(minutes=5)
+        for limit in ("count", "bytes"):
+            self.pull_oversize = limit
+            self.outbound.clear()
+            response = await self.sync()
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {"status": "active", "inserted": 2 if limit == "count" else 0})
+            params = [req.url.params for req in self.outbound if req.url.path.endswith(TIMESERIES_PATH)]
+            first_start = datetime.fromisoformat(params[0]["from_timestamp"])
+            expected_hours = 72 if limit == "count" else 24
+            self.assertLess(abs(first_start - (now - timedelta(hours=expected_hours))), timedelta(seconds=3))
+            windows = [datetime.fromisoformat(p["to_timestamp"]) - datetime.fromisoformat(p["from_timestamp"])
+                       for p in params]
+            self.assertGreater(max(windows), timedelta(hours=1))
+            self.assertLessEqual(max(windows), timedelta(hours=24))
+            self.assertLessEqual(min(windows), timedelta(hours=1))
+
     async def test_signature_invalid_or_absent_or_secret_unconfigured(self):
         raw = b"[]"
 
@@ -348,7 +504,7 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             headers = {"X-Body-Signature": supplied} if supplied and supplied.isascii() else {}
             response = await self.client.post(WEBHOOK, content=raw, headers=headers)
             self.assertEqual(response.status_code, 401, response.text)
-        self.settings = configuration().model_copy(update={"spike_webhook_secret": SecretStr("")})
+        self.settings = configuration(spike_webhook_secret="")
         response = await self.client.post(WEBHOOK, content=raw, headers={"X-Body-Signature": self.signature(raw)})
         self.assertEqual(response.status_code, 401)
 
@@ -533,6 +689,10 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         self.series_status = 503
         self.assertEqual((await self.webhook(payload)).status_code, 502)
         self.series_status = 200
+        self.pull_providers = None
+        self.pull_measured_at = None
+        self.pull_oversize = None
+        self.on_userinfo = None
         self.assertEqual((await self.webhook(payload)).status_code, 200)
         self.assertEqual((await self.counts())[1], 1)
 

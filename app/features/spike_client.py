@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 import httpx
 import jwt
 from pydantic import (
-    AliasChoices, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictInt,
+    AliasChoices, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, StrictInt,
     TypeAdapter, ValidationError,
 )
 
@@ -22,10 +22,12 @@ PROVIDER = "spike"
 # VERIFICAR contra docs.spikeapi.com con cuenta real
 # Configurar SPIKE_API_BASE_URL con la versión, p. ej. https://app-api.spikeapi.com/v3.
 AUTH_PATH = "auth/hmac"
+USERINFO_PATH = "userinfo"
 TIMESERIES_PATH = "queries/timeseries"
 SIGNATURE_HEADER = "X-Body-Signature"
 WEBHOOK_MAX_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 512 * 1024
+MAX_SERIES_VALUES = 4096
 MAX_SESSION_SECONDS = 15 * 60
 
 # VERIFICAR contra docs.spikeapi.com con cuenta real
@@ -90,6 +92,23 @@ class Notification(BaseModel):
         return "derived:" + sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
+class IntegratedProvider(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    provider_slug: ProviderSlug
+    is_integration_broken: StrictBool
+
+
+class UserInfo(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    integrated_providers: list[IntegratedProvider] | None
+
+
+class TimeSeriesTooLarge(Exception):
+    """La ventana debe dividirse antes de intentar ingestar la respuesta."""
+
+
 class TimeSeries(BaseModel):
     # VERIFICAR contra docs.spikeapi.com con cuenta real
     # El ejemplo y el esquema difieren en el nombre de la fecha base.
@@ -99,9 +118,9 @@ class TimeSeries(BaseModel):
     start: ProviderDateTime | None = Field(
         default=None, validation_alias=AliasChoices("start_at", "from_timestamp"),
     )
-    offsets: list[StrictInt] | None = Field(max_length=4096)
-    durations: list[StrictInt] | None = Field(max_length=4096)
-    values: list[SampleValue] | None = Field(max_length=4096)
+    offsets: list[StrictInt] | None = Field(max_length=MAX_SERIES_VALUES)
+    durations: list[StrictInt] | None = Field(max_length=MAX_SERIES_VALUES)
+    values: list[SampleValue] | None = Field(max_length=MAX_SERIES_VALUES)
     providers: list[ProviderSlug] | None = None
     unit: str | None = None
 
@@ -168,15 +187,19 @@ class SpikeClient:
         self.settings = settings
         self.http = http
 
-    async def _request(self, method: str, path: str, **kwargs):
+    async def _request(self, method: str, path: str, *, split_oversize=False, **kwargs):
         url = f"{self.settings.spike_api_base_url.rstrip('/')}/{path}"
         log_scope = _spike_http_request.set(True)
         try:
             async with self.http.stream(method, url, **kwargs) as response:
+                if split_oversize and response.status_code == 413:
+                    raise TimeSeriesTooLarge
                 response.raise_for_status()
                 content = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
                     if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                        if split_oversize:
+                            raise TimeSeriesTooLarge
                         raise _upstream_error()
                     content.extend(chunk)
             return json.loads(content)
@@ -225,18 +248,63 @@ class SpikeClient:
         token = await self._access_token(event.provider_user_id)
         samples = []
         for metric in metrics:
-            data = await self._request(
-                "GET", TIMESERIES_PATH, headers={"Authorization": f"Bearer {token}"},
-                params={
-                    "metric": metric, "providers": event.provider_slug,
-                    "from_timestamp": start.isoformat(), "to_timestamp": end.isoformat(),
-                },
-            )
+            data = await self._series(token, metric, event.provider_slug, start, end)
             samples.extend(self._normalize_series(data, metric, event.provider_slug, start, end))
         return samples
 
+    async def _series(self, token, metric, provider, start, end, *, split_oversize=False):
+        return await self._request(
+            "GET", TIMESERIES_PATH, headers={"Authorization": f"Bearer {token}"},
+            params={
+                "metric": metric, "providers": provider,
+                "from_timestamp": start.isoformat(), "to_timestamp": end.isoformat(),
+            },
+            split_oversize=split_oversize,
+        )
+
+    async def pull_samples(
+        self, provider_user_id: str, provider_slug: str | None, start: datetime, end: datetime,
+    ) -> tuple[str | None, list[Sample]]:
+        token = await self._access_token(provider_user_id)
+        data = await self._request("GET", USERINFO_PATH, headers={"Authorization": f"Bearer {token}"})
+        try:
+            providers = [
+                provider.provider_slug for provider in (UserInfo.model_validate(data).integrated_providers or [])
+                if not provider.is_integration_broken
+            ]
+        except ValidationError:
+            raise _upstream_error() from None
+        selected = provider_slug or next(iter(providers), None)
+        if selected not in providers:
+            return None, []
+
+        samples = []
+        while start < end:
+            stop = min(start + timedelta(hours=24), end)
+            for metric in ("heartrate", "steps"):
+                samples.extend(await self._pull_series(token, metric, selected, start, stop))
+            start = stop
+        return selected, samples
+
+    async def _pull_series(self, token, metric, provider, start, end) -> list[Sample]:
+        try:
+            data = await self._series(token, metric, provider, start, end, split_oversize=True)
+            if isinstance(data, dict) and any(
+                isinstance(data.get(field), list) and len(data[field]) > MAX_SERIES_VALUES
+                for field in ("offsets", "durations", "values")
+            ):
+                raise TimeSeriesTooLarge
+        except TimeSeriesTooLarge:
+            if end - start <= timedelta(minutes=1):
+                raise _upstream_error() from None
+            middle = start + (end - start) // 2
+            before = await self._pull_series(token, metric, provider, start, middle)
+            after = await self._pull_series(token, metric, provider, middle, end)
+            return before + after
+        return self._normalize_series(data, metric, provider, start, end, discard_outside=True)
+
     @staticmethod
-    def _normalize_series(data, metric, provider, start, end) -> list[Sample]:
+    def _normalize_series(data, metric, provider, start, end, *, discard_outside=False) -> list[Sample]:
         kind, spike_unit, unit, maximum = METRICS[metric]
         try:
             series = TimeSeries.model_validate(data)
@@ -256,7 +324,12 @@ class SpikeClient:
             if series.start is None:
                 raise ValueError
             samples = []
+            minimum = (start - series.start) // timedelta(microseconds=1)
+            maximum_exclusive = (end - series.start) // timedelta(microseconds=1)
             for offset, duration, value in zip(offsets, durations, values):
+                # Compara antes de construir la fecha para descartar también offsets enormes.
+                if discard_outside and not minimum <= offset * 1000 < maximum_exclusive:
+                    continue
                 measured = series.start + timedelta(milliseconds=offset)
                 if (
                     offset < 0 or duration < 0 or not start <= measured < end
