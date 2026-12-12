@@ -3,6 +3,7 @@
 import hmac
 import json
 import logging
+from asyncio import CancelledError
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -118,9 +119,9 @@ class TimeSeries(BaseModel):
     start: ProviderDateTime | None = Field(
         default=None, validation_alias=AliasChoices("start_at", "from_timestamp"),
     )
-    offsets: list[StrictInt] | None = Field(max_length=MAX_SERIES_VALUES)
-    durations: list[StrictInt] | None = Field(max_length=MAX_SERIES_VALUES)
-    values: list[SampleValue] | None = Field(max_length=MAX_SERIES_VALUES)
+    offsets: list[StrictInt] | None = Field(default=None, max_length=MAX_SERIES_VALUES)
+    durations: list[StrictInt] | None = Field(default=None, max_length=MAX_SERIES_VALUES)
+    values: list[SampleValue] | None = Field(default=None, max_length=MAX_SERIES_VALUES)
     providers: list[ProviderSlug] | None = None
     unit: str | None = None
 
@@ -134,6 +135,7 @@ class Sample(BaseModel):
 
 _notifications = TypeAdapter(Annotated[list[Notification], Field(min_length=1, max_length=100)])
 _spike_http_request = ContextVar("spike_http_request", default=False)
+logger = logging.getLogger(__name__)
 
 
 def _allow_http_log(record: logging.LogRecord) -> bool:
@@ -176,6 +178,13 @@ def _upstream_error() -> AppError:
     return AppError(502, "PROVIDER_RESPONSE_INVALID", "Spike no entregó una respuesta utilizable.")
 
 
+def _warn(path: str, status: int | None, error_type: type[BaseException]) -> None:
+    if status is None:
+        logger.warning("%s %s", path, error_type.__name__)
+    else:
+        logger.warning("%s %d %s", path, status, error_type.__name__)
+
+
 def user_signature(settings: Settings, provider_user_id: str) -> str:
     return hmac.digest(
         settings.spike_api_key.get_secret_value().encode(), provider_user_id.encode(), "sha256",
@@ -190,39 +199,49 @@ class SpikeClient:
     async def _request(self, method: str, path: str, *, split_oversize=False, **kwargs):
         url = f"{self.settings.spike_api_base_url.rstrip('/')}/{path}"
         log_scope = _spike_http_request.set(True)
+        status = None
         try:
             async with self.http.stream(method, url, **kwargs) as response:
+                status = response.status_code
                 if split_oversize and response.status_code == 413:
                     raise TimeSeriesTooLarge
                 response.raise_for_status()
                 content = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
                     if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
-                        if split_oversize:
-                            raise TimeSeriesTooLarge
-                        raise _upstream_error()
+                        raise TimeSeriesTooLarge
                     content.extend(chunk)
-            return json.loads(content)
-        except (httpx.HTTPError, ValueError, RecursionError):
+            return json.loads(content), status
+        except TimeSeriesTooLarge:
+            _warn(path, status, TimeSeriesTooLarge)
+            if split_oversize:
+                raise
+            raise _upstream_error() from None
+        except CancelledError:
+            _warn(path, status, CancelledError)
+            raise
+        except (httpx.HTTPError, ValueError, RecursionError) as exc:
+            _warn(path, status, type(exc))
             raise _upstream_error() from None
         finally:
             _spike_http_request.reset(log_scope)
 
-    async def _access_token(self, provider_user_id: str) -> str:
+    async def _access_token(self, provider_user_id: str) -> tuple[str, int]:
         # VERIFICAR contra docs.spikeapi.com con cuenta real
         # La descripción indica string para application_id y el ejemplo envía un entero.
-        result = await self._request("POST", AUTH_PATH, json={
+        result, status = await self._request("POST", AUTH_PATH, json={
             "application_id": self.settings.spike_app_id,
             "application_user_id": provider_user_id,
             "signature": user_signature(self.settings, provider_user_id),
         })
         token = result.get("access_token") if isinstance(result, dict) else None
         if not isinstance(token, str) or not token or len(token) > 8192 or token.count(".") != 2:
+            _warn(AUTH_PATH, status, ValueError)
             raise _upstream_error()
-        return token
+        return token, status
 
     async def session_token(self, provider_user_id: str) -> str:
-        token = await self._access_token(provider_user_id)
+        token, status = await self._access_token(provider_user_id)
         # VERIFICAR contra docs.spikeapi.com con cuenta real
         # Se comprueba la vigencia del token recibido por TLS. Spike lo valida al usarlo.
         try:
@@ -231,8 +250,10 @@ class SpikeClient:
             ttl = expires - datetime.now(timezone.utc).timestamp() if type(expires) is int else 0
             if claims.get("sub") == provider_user_id and 0 < ttl <= MAX_SESSION_SECONDS:
                 return token
-        except (jwt.InvalidTokenError, OverflowError):
-            pass
+        except (jwt.InvalidTokenError, OverflowError) as exc:
+            _warn(AUTH_PATH, status, type(exc))
+        else:
+            _warn(AUTH_PATH, status, ValueError)
         raise AppError(502, "PROVIDER_SHORT_SESSION_UNAVAILABLE", "Spike no entregó una sesión de corta duración.")
 
     async def samples(self, event: Notification, since: datetime) -> list[Sample]:
@@ -245,11 +266,11 @@ class SpikeClient:
         end = event.latest_record_end_at + timedelta(milliseconds=1)
         if start >= end:
             return []
-        token = await self._access_token(event.provider_user_id)
+        token, _ = await self._access_token(event.provider_user_id)
         samples = []
         for metric in metrics:
-            data = await self._series(token, metric, event.provider_slug, start, end)
-            samples.extend(self._normalize_series(data, metric, event.provider_slug, start, end))
+            data, status = await self._series(token, metric, event.provider_slug, start, end)
+            samples.extend(self._normalize_series(data, metric, event.provider_slug, start, end, status=status))
         return samples
 
     async def _series(self, token, metric, provider, start, end, *, split_oversize=False):
@@ -265,14 +286,15 @@ class SpikeClient:
     async def pull_samples(
         self, provider_user_id: str, provider_slug: str | None, start: datetime, end: datetime,
     ) -> tuple[str | None, list[Sample]]:
-        token = await self._access_token(provider_user_id)
-        data = await self._request("GET", USERINFO_PATH, headers={"Authorization": f"Bearer {token}"})
+        token, _ = await self._access_token(provider_user_id)
+        data, status = await self._request("GET", USERINFO_PATH, headers={"Authorization": f"Bearer {token}"})
         try:
             providers = [
                 provider.provider_slug for provider in (UserInfo.model_validate(data).integrated_providers or [])
                 if not provider.is_integration_broken
             ]
-        except ValidationError:
+        except ValidationError as exc:
+            _warn(USERINFO_PATH, status, type(exc))
             raise _upstream_error() from None
         selected = provider_slug or next(iter(providers), None)
         if selected not in providers:
@@ -288,11 +310,12 @@ class SpikeClient:
 
     async def _pull_series(self, token, metric, provider, start, end) -> list[Sample]:
         try:
-            data = await self._series(token, metric, provider, start, end, split_oversize=True)
+            data, status = await self._series(token, metric, provider, start, end, split_oversize=True)
             if isinstance(data, dict) and any(
                 isinstance(data.get(field), list) and len(data[field]) > MAX_SERIES_VALUES
                 for field in ("offsets", "durations", "values")
             ):
+                _warn(TIMESERIES_PATH, status, TimeSeriesTooLarge)
                 raise TimeSeriesTooLarge
         except TimeSeriesTooLarge:
             if end - start <= timedelta(minutes=1):
@@ -301,10 +324,10 @@ class SpikeClient:
             before = await self._pull_series(token, metric, provider, start, middle)
             after = await self._pull_series(token, metric, provider, middle, end)
             return before + after
-        return self._normalize_series(data, metric, provider, start, end, discard_outside=True)
+        return self._normalize_series(data, metric, provider, start, end, discard_outside=True, status=status)
 
     @staticmethod
-    def _normalize_series(data, metric, provider, start, end, *, discard_outside=False) -> list[Sample]:
+    def _normalize_series(data, metric, provider, start, end, *, discard_outside=False, status=None) -> list[Sample]:
         kind, spike_unit, unit, maximum = METRICS[metric]
         try:
             series = TimeSeries.model_validate(data)
@@ -338,5 +361,6 @@ class SpikeClient:
                     raise ValueError
                 samples.append(Sample(kind=kind, unit=unit, value=value, measured_at=measured))
             return samples
-        except (ValidationError, ValueError, OverflowError):
+        except (ValidationError, ValueError, OverflowError) as exc:
+            _warn(TIMESERIES_PATH, status, type(exc))
             raise _upstream_error() from None

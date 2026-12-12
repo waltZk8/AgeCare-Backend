@@ -121,6 +121,62 @@ def test_spike_accepts_empty_series_but_rejects_missing_alignment():
         SpikeClient._normalize_series(data | {"values": [80]}, "heartrate", "garmin", at, at)
 
 
+def test_spike_accepts_sparse_empty_timeseries_response():
+    start = datetime(2026, 12, 12, tzinfo=NOW)
+    end = start + timedelta(hours=1)
+    response = {
+        "metric": "heartrate", "from_timestamp": start.isoformat(), "to_timestamp": end.isoformat(),
+    }
+    assert SpikeClient._normalize_series(response, "heartrate", "garmin", start, end) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "warning"), [
+    ("http", "auth/hmac 503 HTTPStatusError"),
+    ("transport", "userinfo ConnectError"),
+    ("userinfo", "userinfo 200 ValidationError"),
+    ("series", "queries/timeseries 200 ValidationError"),
+])
+async def test_spike_warning_logs_only_route_status_and_error_type(failure, warning, caplog):
+    user_id = "opaque-test-spike-user"
+    token = "mock.test.bearer"
+    body = "sensitive-response-marker"
+    signature = None
+
+    def mock(request):
+        nonlocal signature
+        if request.url.path.endswith(AUTH_PATH):
+            signature = json.loads(request.content)["signature"]
+            if failure == "http":
+                return httpx.Response(503, text=body)
+            return httpx.Response(200, json={"access_token": token})
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        if request.url.path.endswith(USERINFO_PATH):
+            if failure == "transport":
+                raise httpx.ConnectError(body, request=request)
+            if failure == "userinfo":
+                return httpx.Response(200, json={"integrated_providers": body})
+            return httpx.Response(200, json={"integrated_providers": [
+                {"provider_slug": "garmin", "is_integration_broken": False},
+            ]})
+        assert request.url.path.endswith(TIMESERIES_PATH)
+        return httpx.Response(200, json={"metric": "heartrate", "values": [body]})
+
+    caplog.set_level(logging.INFO)
+    start = datetime(2026, 12, 12, tzinfo=NOW)
+    async with CLIENT(transport=httpx.MockTransport(mock)) as http:
+        with pytest.raises(AppError, match="Spike"):
+            await SpikeClient(configuration(), http).pull_samples(user_id, None, start, start + timedelta(hours=1))
+
+    records = [record for record in caplog.records if record.name == "app.features.spike_client"]
+    assert [(record.levelname, record.getMessage(), record.exc_info) for record in records] == [
+        ("WARNING", warning, None),
+    ]
+    assert signature
+    for marker in (user_id, token, body, signature, "spike.example.test", "from_timestamp"):
+        assert marker not in caplog.text
+
+
 class SpikeTests(unittest.IsolatedAsyncioTestCase):
     @pytest.fixture(autouse=True)
     def capture(self, caplog):
