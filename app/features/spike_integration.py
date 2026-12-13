@@ -368,14 +368,31 @@ async def store_sleeps(db: AsyncSession, connection: WearableConnection, session
         for phase, minutes in stage_totals.items():
             if minutes <= 24 * 60:
                 phases.setdefault(phase, minutes)
+        start = as_utc(session.start_at_timestamp)
         end = as_utc(session.end_at_timestamp)
         modified = as_utc(session.modified_at).isoformat() if session.modified_at else None
         client_id = uuid5(NAMESPACE_URL, f"{connection.id}:sleep:{session.key}")
-        rows = (await db.scalars(select(VitalReading).where(
+        record_ids = set(session.record_ids or ())
+        # Las filas de etapa 2 conservan solo el UUID derivado, no los IDs de Spike.
+        legacy_ids = {uuid5(NAMESPACE_URL, f"{connection.id}:sleep:{key}")
+                      for key in record_ids | {start.isoformat()}}
+        candidates = (await db.scalars(select(VitalReading).where(
             VitalReading.patient_id == connection.patient_id,
             VitalReading.type == SLEEP_KIND, VitalReading.source == "wearable",
-            or_(VitalReading.client_id == client_id, VitalReading.measured_at == end),
+            or_(VitalReading.client_id.in_(legacy_ids | {client_id}),
+                VitalReading.measured_at.between(start - timedelta(days=1), end + timedelta(days=1))),
         ))).all()
+        rows = []
+        for candidate in candidates:
+            meta = candidate.meta or {}
+            if meta.get("sleep_provider_slug") not in (None, session.provider_slug):
+                continue
+            previous_ids = set(meta.get("sleep_record_ids", ()))
+            if (candidate.client_id == client_id or as_utc(candidate.measured_at) == end
+                    or (not previous_ids and candidate.client_id in legacy_ids)
+                    or record_ids.intersection(previous_ids)
+                    or (not (previous_ids and record_ids) and meta.get("sleep_start_at") == start.isoformat())):
+                rows.append(candidate)
         # Si un cambio de hora colisiona con otra sesión existente, preserva ambas.
         if len(rows) > 1:
             continue
@@ -388,8 +405,13 @@ async def store_sleeps(db: AsyncSession, connection: WearableConnection, session
                                client_id=client_id, type=SLEEP_KIND, source="wearable", provider=PROVIDER)
             db.add(row)
             inserted += 1
+        previous_ids = (row.meta or {}).get("sleep_record_ids", ())
         row.value, row.unit, row.measured_at = duration, "min", end
-        row.meta = {"sleep_stages": phases, "sleep_modified_at": modified}
+        row.meta = {
+            "sleep_stages": phases, "sleep_modified_at": modified,
+            "sleep_start_at": start.isoformat(), "sleep_provider_slug": session.provider_slug,
+            "sleep_record_ids": sorted(record_ids) + sorted(set(previous_ids) - record_ids)[:100 - len(record_ids)],
+        }
         await db.flush()
     return inserted
 

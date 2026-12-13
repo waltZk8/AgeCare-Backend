@@ -175,7 +175,7 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guide_questions_are_answered_from_records(self):
         sleep = (await self.ask('a', '¿Cómo ha dormido esta semana?')).json()
-        self.assertIn('no registra mediciones de sueño', sleep['answer'])
+        self.assertIn('No hay registros de sueño', sleep['answer'])
         self.assertIn(self.mark('OBSERVACION', 'a'), sleep['answer'])
         skipped = (await self.ask('a', '¿Se ha saltado alguna medicina?')).json()
         self.assertIn('1 como omitidas', skipped['answer'])
@@ -272,6 +272,25 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DetectionTests(unittest.TestCase):
+    def test_record_topic_wins_over_incidental_sign_words(self):
+        today = datetime(2026, 12, 7).date()
+        cases = {
+            '¿Tomó la pastilla para el pulso hoy?': 'adherence',
+            '¿Se saltó algún remedio para el oxígeno?': 'adherence',
+            '¿Hay alertas de oxígeno?': 'alerts',
+            '¿Qué medicamentos toma para el pulso?': 'medications',
+            '¿Cuáles son los pasos para subir un documento?': 'documents',
+            'Resumen de signos de hoy': 'vitals',
+            'Resumen de sueño de la semana': 'sleep',
+            'Resumen de hoy': 'vitals',
+            'Resumen de la semana': 'vitals',
+            '¿Cómo está el pulso hoy?': 'vitals',
+            'Resume cómo estuvo esta semana': 'summary',
+        }
+        for question, expected in cases.items():
+            with self.subTest(question=question):
+                self.assertEqual(topic_of(question, requested_period(question, today)), expected)
+
     def test_periods(self):
         today = datetime(2026, 12, 7).date()
         may = requested_period('Resúmeme cómo estuvo mamá en mayo', today)

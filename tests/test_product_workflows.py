@@ -769,7 +769,8 @@ class ProductWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()['answer_kind'],'app_help')
         context=provider.await_args.args[0]
         self.assertTrue(context['solo_ayuda_de_la_aplicacion']);self.assertTrue(context['puede_invitar'])
-        for field in ('ficha','notas_del_perfil','condiciones_registradas','controles_registrados','rutina_registrada','planes','tomas','miembros','signos'):
+        self.assertNotIn('signos', context)
+        for field in ('ficha','notas_del_perfil','condiciones_registradas','controles_registrados','rutina_registrada','planes','tomas','miembros'):
             self.assertNotIn(field,context)
         serialized=str(context)
         for secret in ('Persona a','19-10-2020','example.com'):

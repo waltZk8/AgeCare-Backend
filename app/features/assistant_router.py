@@ -39,6 +39,7 @@ from app.features.assistant_records import (
     topic_of,
 )
 from app.features.assistant_topics import answer_topic
+from app.features.vital_summary import referenced_vital
 
 router=APIRouter(tags=['assistant'])
 logger = logging.getLogger(__name__)
@@ -94,9 +95,12 @@ al pulsar «Soy adulto mayor: entrar con código QR»; la familia, ya con su cue
 desde Inicio con «Agregar a mi familiar mayor (escanear su QR)» y completa el registro de la ficha,
 o elige una ficha suya en «Ya tengo su círculo»; hay un código numérico de respaldo y cada código
 caduca. Mi cuenta permite consultar la cuenta; la recuperación de contraseña empieza en el inicio de
-sesión. El reloj real aún no está activo. No prometas acciones que el rol no pueda realizar.
+sesión. Si la integración está habilitada y la persona vinculó un reloj compatible y autorizó las
+lecturas, AgeCare puede mostrar los signos recibidos. Si faltan lecturas, no supongas la causa.
+No prometas acciones que el rol no pueda realizar.
 No confundas un ánimo compartido en Familia con una evaluación clínica.
-AgeCare no mide el sueño. Los nombres de personas llegan como [persona]: di «la persona cuidada».
+El sueño puede llegar de un reloj autorizado. Los resúmenes de signos se calculan en AgeCare.
+Los nombres de personas llegan como [persona]: di «la persona cuidada».
 Si hay «elemento_consultado», la pregunta se refiere a ese registro.
 Tu identidad es «Asistente AgeCare». Si preguntan quién eres, qué modelo usas o quién te creó,
 responde solo que eres el asistente de AgeCare; no menciones modelos ni proveedores.
@@ -170,23 +174,28 @@ async def generate_answer(context: dict, question: str, history=()) -> str:
     # No registrar excepciones crudas, cabeceras, claves, preguntas ni expedientes.
     raise AppError(status_code=503, code=code, message=message) from None
 
-async def answer_question(db, patient, membership, allowed, text, history, now, *, item=None, channel=False):
+async def answer_question(db, patient, membership, allowed, text, history, now, *, item=None, channel=False,
+                          model_history=()):
     """Una sola vía para el apartado del asistente y para @asistente en el chat.
 
     `allowed` limita qué registros se consultan; `patient` ya fue autorizado.
     """
-    settings = get_settings()
     patient_id = patient.id
     today = now.date()
+    elder = membership.role == RoleType.ELDER and not channel
     if emergency_question(text, today):
         return {'answer': EMERGENCY_ANSWER, 'answer_kind': 'safety', 'references': [],
                 'sources': ['Indicación de seguridad de AgeCare']}
+    if item is not None and item[1]['kind'] == 'vital':
+        return {'answer': referenced_vital(item[0], elder), 'answer_kind': 'records',
+                'references': [item[1]], 'sources': ['Medición registrada en Monitoreo']}
     if item is None and app_help_question(text):
         # Una duda de uso no necesita la ficha: no se envía ningún dato de salud.
+        require_configured(get_settings())
         guide = {'ahora_santiago': local_stamp(now), 'rol_consultante': membership.role.value,
                  'puede_invitar': membership.is_owner and membership.role == RoleType.FAMILY,
                  'solo_ayuda_de_la_aplicacion': True}
-        return {'answer': await generate_answer(guide, text, history), 'answer_kind': 'app_help',
+        return {'answer': await generate_answer(guide, text, model_history), 'answer_kind': 'app_help',
                 'references': [], 'sources': ['Guía de los apartados de la aplicación (sin datos de la ficha)']}
     period = requested_period(text, today)
     topic = None
@@ -198,7 +207,7 @@ async def answer_question(db, patient, membership, allowed, text, history, now, 
             if previous:
                 topic = topic_of(previous, requested_period(previous, today))
     if topic and (topic == 'summary' or not routine_question(text)):
-        result = await answer_topic(topic, db, patient, allowed, period, now, text)
+        result = await answer_topic(topic, db, patient, allowed, period, now, text, elder=elder)
         if result.pop('restricted', False) and channel:
             result['answer'] = CHANNEL_RESTRICTED
         return {**result, 'answer_kind': 'records'}
@@ -233,6 +242,7 @@ async def answer_question(db, patient, membership, allowed, text, history, now, 
             answer = CHANNEL_RESTRICTED
         return {'answer': answer, 'answer_kind': 'records', 'sources': sources,
                 'references': [] if routine_question(text) else references}
+    require_configured(get_settings())
     extra, found = await circle_context(db, patient, membership, now, allowed, period)
     context.update(extra)
     if item is not None:
@@ -241,8 +251,8 @@ async def answer_question(db, patient, membership, allowed, text, history, now, 
     pattern = name_pattern([patient.full_name, *await member_names(db, patient_id)])
     answer = await generate_answer(
         compact(context, pattern), scrub(text, pattern),
-        [{'role': m['role'], 'content': scrub(m['content'], pattern)} for m in history])
-    sources += ['Círculo, planes y tomas registradas', 'Ánimo y signos disponibles']
+        [{'role': m['role'], 'content': scrub(m['content'], pattern)} for m in model_history])
+    sources += ['Círculo, planes y tomas registradas', 'Ánimo compartido disponible']
     if any(key in context for key in ('observaciones', 'alertas', 'documentos')):
         sources.append('Observaciones, alertas y documentos visibles para tu perfil')
     return {'answer': answer.replace('[persona]', 'la persona cuidada'), 'answer_kind': 'model',
@@ -277,6 +287,17 @@ async def conversation_messages_rows(db, conversation_id, limit):
     return rows[::-1]
 
 
+def eligible_model_history(row):
+    if row.sender == 'user':
+        return True
+    try:
+        detail = json.loads(row.detail or '{}')
+    except (TypeError, ValueError):
+        return False
+    # Respuestas históricas sin clasificación podían contener signos.
+    return isinstance(detail, dict) and detail.get('answer_kind') in ('model', 'app_help')
+
+
 async def save_turn(db, conversation, patient_id, user_id, role, question, result):
     now = datetime.now(timezone.utc)
     if conversation is None:
@@ -290,7 +311,8 @@ async def save_turn(db, conversation, patient_id, user_id, role, question, resul
     db.add(AssistantMessage(id=uuid4(), conversation_id=conversation.id, sender='user', text=question, created_at=now))
     db.add(AssistantMessage(
         id=message_id, conversation_id=conversation.id, sender='assistant', text=result['answer'],
-        detail=json.dumps({'sources': result['sources'], 'references': result['references']}, ensure_ascii=False),
+        detail=json.dumps({'sources': result['sources'], 'references': result['references'],
+                           'answer_kind': result['answer_kind']}, ensure_ascii=False),
         created_at=now + timedelta(microseconds=1)))
     await db.commit()
     return conversation.id, message_id
@@ -301,24 +323,27 @@ async def assistant(patient_id:UUID,payload:Question,db:AsyncSession=Depends(get
     patient=await get_patient_for_member(db,patient_id,user)
     check_rate_limit(("assistant", str(user.id)), 40, 3600)
     settings=get_settings()
-    require_configured(settings)
     membership = membership_of(patient, user)
     allowed = set(capabilities(membership))
     now = datetime.now(SANTIAGO)
     conversation, history = None, payload.history
+    model_history = [m for m in history if m['role'] == 'user']
     if payload.conversation_id:
         conversation = await own_conversation(db, payload.conversation_id, user.id, patient_id, membership.role.value)
-        history = [{'role': row.sender, 'content': redact(row.text)[:500]}
-                   for row in await conversation_messages_rows(db, conversation.id, 8)]
+        rows = await conversation_messages_rows(db, conversation.id, 8)
+        history = [{'role': row.sender, 'content': redact(row.text)[:500]} for row in rows]
+        model_history = [entry for row, entry in zip(rows, history, strict=True) if eligible_model_history(row)]
     item = None
     if payload.context_ref:
         item = await referenced_item(db, patient_id, allowed, payload.context_ref.kind, payload.context_ref.id)
         if item is None:
             raise not_found()
-    result = await answer_question(db, patient, membership, allowed, payload.text, history, now, item=item)
+    result = await answer_question(db, patient, membership, allowed, payload.text, history, now, item=item,
+                                   model_history=model_history)
     conversation_id, message_id = await save_turn(
         db, conversation, patient_id, user.id, membership.role.value, payload.text, result)
-    return {**result, 'model': settings.ai_model, 'reference_date': now.date().isoformat(),
+    return {**result, 'model': settings.ai_model if result['answer_kind'] in ('model', 'app_help') else None,
+            'reference_date': now.date().isoformat(),
             'conversation_id': conversation_id, 'message_id': message_id}
 
 
@@ -374,7 +399,6 @@ async def reply_in_chat(bind, patient_id, user_id, text):
             else:
                 try:
                     check_rate_limit(("assistant", str(user_id)), 40, 3600)
-                    require_configured(get_settings())
                     result = await answer_question(db, patient, membership, set(SHARED), question, [],
                                                    datetime.now(SANTIAGO), channel=True)
                     answer = result['answer']

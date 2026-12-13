@@ -14,7 +14,7 @@ from sqlalchemy import or_, select
 from app.core.capabilities import capabilities
 from app.features.moderation_removals import visible
 from app.features.routine import SANTIAGO
-from app.features.vitals import UNITS
+from app.features.vitals import DISPLAY_TYPES, UNITS, build_summary, dto
 from app.models.care_note import CareNote
 from app.models.circle import CircleMessage
 from app.models.dose_alert import DoseAlert
@@ -31,7 +31,7 @@ from app.models.vital import VitalReading
 AREA_CAPABILITY = {
     'profile': 'profile.read', 'controls': 'controls.read', 'documents': 'controls.read',
     'observations': 'care_notes.read', 'alerts': 'dose_alerts.read', 'routine': 'routine.read',
-    'mood': 'mood.read',
+    'mood': 'mood.read', 'vitals': 'circle.read',
 }
 
 # Lo que pueden ver todos los perfiles: límite de las respuestas en el chat común.
@@ -228,10 +228,11 @@ def alert_label(alert, dose):
     return f'{what}, {local(alert.detected_at):%d/%m %H:%M}'
 
 
-def vital_entry(reading):
-    return {'tipo': reading.type, 'valor': reading.value, 'unidad': UNITS.get(reading.type, reading.unit),
-            'fecha': local_stamp(reading.measured_at),
-            'origen': 'simulación' if reading.source == 'simulator' else 'sin verificación clínica'}
+async def vital_summary(db, patient_id, allowed, period, now):
+    if not can(allowed, 'vitals'):
+        return {}
+    signs, _ = await build_summary(db, patient_id, period.start, period.end - timedelta(days=1), now)
+    return signs
 
 
 async def circle_context(db, patient, membership, now, allowed, period=None):
@@ -263,15 +264,6 @@ async def circle_context(db, patient, membership, now, allowed, period=None):
     mood_rows = await moods(db, pid, allowed, today - timedelta(days=29), today + timedelta(days=1), 1)
     if mood_rows:
         data['animo_compartido'] = {'estado': mood_rows[0][0], 'fecha': local_stamp(mood_rows[0][1])}
-    signs = []
-    for kind in UNITS:
-        reading = await db.scalar(select(VitalReading).where(VitalReading.patient_id == pid, VitalReading.type == kind)
-                                  .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc()).limit(1))
-        if reading:
-            signs.append(vital_entry(reading))
-            references.append(ref('vital', reading.id, f'Signo {kind} del {local(reading.measured_at):%d/%m}'))
-    if signs:
-        data['signos'] = signs
     month = today - timedelta(days=29)
     since, until = (start, end) if period else (month, today + timedelta(days=1))
     notes = await observations(db, pid, allowed, since, until, 8)
@@ -292,11 +284,12 @@ async def circle_context(db, patient, membership, now, allowed, period=None):
 
 async def referenced_item(db, patient_id, allowed, kind, identifier):
     """El registro sobre el que se pregunta, solo si es de esta ficha y visible."""
-    if kind == 'vital':
+    if kind == 'vital' and can(allowed, 'vitals'):
         row = await db.scalar(select(VitalReading).where(
             VitalReading.id == identifier, VitalReading.patient_id == patient_id,
-            VitalReading.type.in_(tuple(UNITS))))
-        return (vital_entry(row), ref(kind, row.id, f'Signo {row.type}')) if row else None
+            VitalReading.type.in_(DISPLAY_TYPES)))
+        names = {'heart_rate': 'Pulso', 'spo2': 'Saturación de oxígeno', 'steps': 'Pasos', 'sleep_duration': 'Sueño'}
+        return (dto(row), ref(kind, row.id, names[row.type])) if row else None
     if kind == 'medication':
         row = await db.scalar(select(ScheduledDose).where(
             ScheduledDose.id == identifier, ScheduledDose.patient_id == patient_id))

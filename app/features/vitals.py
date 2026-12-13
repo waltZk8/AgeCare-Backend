@@ -222,6 +222,9 @@ def day_summary(day, samples, *, kind, complete):
         source = next((item for item in STEP_SOURCES if item in available), None)
         samples = [row for row in samples if row.source == source]
     values = [row.value for row in samples] if complete else []
+    last = None
+    if values:
+        last = max(samples, key=lambda row: (row.value, row.measured_at, row.id)) if kind == SLEEP_KIND else samples[-1]
     stats = {
         "date": day,
         "min": min(values) if values else None,
@@ -233,6 +236,9 @@ def day_summary(day, samples, *, kind, complete):
         ),
         "source": source if values else None,
         "complete": complete,
+        "count": len(values),
+        "latest": dto(last) if last is not None else None,
+        "has_simulated": bool(values) and any(row.source == "simulator" for row in samples),
     }
     return stats, samples
 
@@ -246,22 +252,14 @@ def curve_points(rows):
     ]
 
 
-@router.get("/summary")
-async def summary(
-    patient_id: UUID,
-    response: Response,
-    days: int = Query(7, ge=1, le=7),
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
+async def build_summary(db, patient_id, first_day, last_day, now):
+    """Agregación compartida por Monitoreo y las respuestas locales del asistente."""
     from app.features.clinical_alerts import effective_threshold_values
 
-    membership = await member(db, patient_id, user)
-    response.headers["Cache-Control"] = "private, no-store"
-    now = datetime.now(UTC)
-    today = now.astimezone(SANTIAGO).date()
-    dates = [today - timedelta(days=i) for i in reversed(range(days))]
-    start = datetime.combine(dates[0], time.min, tzinfo=SANTIAGO).astimezone(UTC)
+    now = utc(now)
+    dates = [first_day + timedelta(days=i) for i in range((last_day - first_day).days + 1)]
+    start = datetime.combine(first_day, time.min, tzinfo=SANTIAGO).astimezone(UTC)
+    end = datetime.combine(last_day + timedelta(days=1), time.min, tzinfo=SANTIAGO).astimezone(UTC)
     threshold = await db.get(VitalThreshold, patient_id)
     limits = effective_threshold_values(threshold)
     signs = {}
@@ -270,7 +268,7 @@ async def summary(
             select(VitalReading)
             .where(
                 VitalReading.patient_id == patient_id, VitalReading.type == kind,
-                VitalReading.measured_at >= start, VitalReading.measured_at <= now,
+                VitalReading.measured_at >= start, VitalReading.measured_at < end, VitalReading.measured_at <= now,
             )
             .order_by(VitalReading.measured_at.desc(), VitalReading.id.desc())
             .limit(MAX_SUMMARY_ROWS_PER_TYPE + 1)
@@ -295,11 +293,24 @@ async def summary(
             ),
             "days": [stats for stats, _ in daily],
             "today_samples": curve_points(daily[-1][1]) if daily[-1][0]["complete"] else [],
-            "has_simulated": any(
-                stats["complete"] and any(row.source == "simulator" for row in samples)
-                for stats, samples in daily
-            ),
+            "has_simulated": any(stats["has_simulated"] for stats, _ in daily),
         }
+    return signs, limits
+
+
+@router.get("/summary")
+async def summary(
+    patient_id: UUID,
+    response: Response,
+    days: int = Query(7, ge=1, le=7),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    membership = await member(db, patient_id, user)
+    response.headers["Cache-Control"] = "private, no-store"
+    now = datetime.now(UTC)
+    today = now.astimezone(SANTIAGO).date()
+    signs, limits = await build_summary(db, patient_id, today - timedelta(days=days - 1), today, now)
     return {
         "items": await latest_items(db, patient_id, limits),
         "summary": signs,

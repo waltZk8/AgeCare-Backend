@@ -1,12 +1,12 @@
 """Respuestas calculadas con los registros de la ficha: no consultan al modelo."""
+import re
 from datetime import timedelta
 
 from app.features import assistant_context as data
 from app.features.assistant_records import Period, normalize
-from app.features.vitals import UNITS
+from app.features.vital_summary import sign_lines
 
 DEFAULT_DAYS = {'adherence': 7, 'vitals': 7, 'sleep': 7, 'observations': 30, 'alerts': 30, 'documents': 30}
-VITAL_NAMES = {'heart_rate': 'Frecuencia cardíaca', 'spo2': 'Saturación de oxígeno', 'steps': 'Pasos'}
 MOOD_ORDER = ('bien', 'regular', 'mal')
 AREA_NAMES = {'observations': 'las observaciones', 'alerts': 'las alertas', 'documents': 'los documentos'}
 SHOWN = 15
@@ -83,8 +83,10 @@ async def medications(db, patient, allowed, period, now, question):
 SLEEP_WORDS = ('dorm', 'duerm', 'durm', 'sueno', 'insomnio', 'siesta')
 
 
-async def sleep(db, patient, allowed, period, now, question):
-    found, references = [], []
+async def sleep(db, patient, allowed, period, now, question, *, elder):
+    signs = await data.vital_summary(db, patient.id, allowed, period, now)
+    lines, references = sign_lines(signs, elder=elder, sleep_only=True)
+    found = []
     for note in await data.observations(db, patient.id, allowed, period.start, period.end, 100):
         if any(word in normalize(note.body) for word in SLEEP_WORDS):
             found.append(f'• {data.local(note.occurred_at):%d/%m}: {note.body[:300]}')
@@ -93,12 +95,12 @@ async def sleep(db, patient, allowed, period, now, question):
         if any(word in normalize(row.notes) for word in SLEEP_WORDS):
             found.append(f'• {row.control_date:%d/%m}: {row.notes[:300]}')
             references.append(data.ref('document', row.id, f'Registro del {row.control_date:%d/%m}'))
-    text = 'AgeCare no registra mediciones de sueño: todavía no hay un dispositivo que lo mida.'
+    text = '\n'.join(lines)
     if found:
         text += f'\nEn las anotaciones {period.label} se menciona:\n' + '\n'.join(_listing(found, 'la ficha'))
     else:
         text += f' Tampoco encontré anotaciones sobre el sueño {period.label}.'
-    return _result(text, references, [_span_source('Anotaciones de la ficha', period)])
+    return _result(text, references, [_span_source('Sueño registrado y anotaciones de la ficha', period)])
 
 
 async def observations(db, patient, allowed, period, now, question):
@@ -126,28 +128,11 @@ async def alerts(db, patient, allowed, period, now, question):
                    [data.ref('alert', a.id, data.alert_label(a, d)) for a, d in found], sources)
 
 
-def _vital_lines(readings):
-    lines, references = [], []
-    for kind, unit in UNITS.items():
-        rows = [r for r in readings if r.type == kind]
-        if not rows:
-            continue
-        values = [r.value for r in rows]
-        simulated = ' (simulación)' if all(r.source == 'simulator' for r in rows) else ''
-        figure = (f'máximo {max(values):g} {unit}' if kind == 'steps' else
-                  f'entre {min(values):g} y {max(values):g} {unit}, promedio {sum(values) / len(values):.0f}')
-        lines.append(f'• {VITAL_NAMES[kind]}{simulated}: {figure} ({len(rows)} lecturas).')
-        references.append(data.ref('vital', rows[0].id, f'{VITAL_NAMES[kind]} del {data.local(rows[0].measured_at):%d/%m}'))
-    return lines, references
-
-
-async def vitals(db, patient, allowed, period, now, question):
-    lines, references = _vital_lines(await data.vital_readings(db, patient.id, period.start, period.end))
+async def vitals(db, patient, allowed, period, now, question, *, elder):
+    signs = await data.vital_summary(db, patient.id, allowed, period, now)
+    lines, references = sign_lines(signs, elder=elder)
     sources = [_span_source('Signos registrados', period)]
-    if not lines:
-        return _result(f'No hay signos registrados {period.label}.', sources=sources)
-    return _result('\n'.join([f'Signos {period.label}:'] + lines
-                             + ['Son registros sin validación clínica. Ante dudas, consulta al médico.']),
+    return _result('\n'.join([f"{'Tus signos' if elder else 'Signos'} {period.label}:", *lines]),
                    references, sources)
 
 
@@ -163,7 +148,7 @@ async def documents(db, patient, allowed, period, now, question):
                    [data.ref('document', identifier, name) for identifier, name, _ in files], sources)
 
 
-async def summary(db, patient, allowed, period, now, question):
+async def summary(db, patient, allowed, period, now, question, *, elder):
     pid, start, end = patient.id, period.start, period.end
     lines, references = [], []
     rows = _past(await data.doses(db, pid, start, end), now)
@@ -176,9 +161,10 @@ async def summary(db, patient, allowed, period, now, question):
     if mood_rows:
         lines.append('Ánimo compartido: ' + ', '.join(
             f'{name} {sum(1 for mood, _ in mood_rows if mood == name)}' for name in MOOD_ORDER) + ' (veces).')
-    vital_lines, vital_refs = _vital_lines(await data.vital_readings(db, pid, start, end))
-    if vital_lines:
-        lines += ['Signos:'] + vital_lines
+    signs = await data.vital_summary(db, pid, allowed, period, now)
+    if signs:
+        vital_lines, vital_refs = sign_lines(signs, elder=elder)
+        lines += ['Tus signos:' if elder else 'Signos:', *vital_lines]
         references += vital_refs
     records = await data.controls(db, pid, allowed, start, end)
     if records:
@@ -212,8 +198,14 @@ HANDLERS = {'adherence': adherence, 'medications': medications, 'sleep': sleep, 
             'alerts': alerts, 'vitals': vitals, 'documents': documents, 'summary': summary}
 
 
-async def answer_topic(topic, db, patient, allowed, period, now, question):
-    if topic in AREA_NAMES and not data.can(allowed, topic):
-        return {**_result(f'Tu perfil no tiene acceso a {AREA_NAMES[topic]} de este círculo.'), 'restricted': True}
+async def answer_topic(topic, db, patient, allowed, period, now, question, *, elder=False):
+    area = 'vitals' if topic in ('vitals', 'sleep') else topic
+    if (area in AREA_NAMES or area == 'vitals') and not data.can(allowed, area):
+        return {**_result(f"Tu perfil no tiene acceso a {AREA_NAMES.get(area, 'los signos')} de este círculo."),
+                'restricted': True}
+    if topic == 'sleep' and period is None and re.search(r'\b(anoche|dormi)\b', normalize(question)):
+        period = Period(now.date(), now.date() + timedelta(days=1), 'hoy')
     period = period or default_period(topic, now.date())
+    if topic in ('summary', 'sleep', 'vitals'):
+        return await HANDLERS[topic](db, patient, allowed, period, now, question, elder=elder)
     return await HANDLERS[topic](db, patient, allowed, period, now, question)

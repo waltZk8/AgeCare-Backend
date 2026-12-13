@@ -523,6 +523,16 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
         original = by_type["sleep_duration"]
         self.assertEqual(original["value"], 450)
         self.assertEqual(original["sleep_stages"], {"deep": 90})
+        # En etapa 2 solo se guardaban las fases y la fecha de revisión.
+        async with self.sessions() as db:
+            row = await db.scalar(select(VitalReading).where(
+                VitalReading.patient_id == self.patient.id, VitalReading.type == "sleep_duration",
+            ))
+            row.meta = {key: value for key, value in row.meta.items() if key in {
+                "sleep_stages", "sleep_modified_at",
+            }}
+            await db.commit()
+        sleep["record_ids"] = ["record-1", "extra-stage"]
         sleep["end_at_timestamp"] = (self.pull_measured_at + timedelta(seconds=5)).isoformat()
         sleep["modified_at"] = sleep["end_at_timestamp"]
         sleep["metrics"] = {"sleep_duration": 28_800_000, "sleep_duration_rem": 3_600_000}
@@ -544,9 +554,12 @@ class SpikeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(sign.type == "spo2" for sign in signs))
             self.assertFalse(any(sign.type.startswith("sleep") for sign in signs))
             from uuid import UUID
-            self.assertIsNone(await referenced_item(
-                db, self.patient.id, {}, "vital", UUID(original["reading_id"]),
-            ))
+            self.assertIsNone(await referenced_item(db, self.patient.id, {}, "vital", UUID(original["reading_id"])))
+            entry, reference = await referenced_item(
+                db, self.patient.id, {"circle.read"}, "vital", UUID(original["reading_id"]),
+            )
+            self.assertEqual(entry["value"], 480)
+            self.assertEqual(reference["label"], "Sueño")
 
     async def test_sleep_failure_and_nullable_sleeps_do_not_block_legacy_metrics(self):
         await self.prepare_pull()

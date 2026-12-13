@@ -110,10 +110,18 @@ def topic_of(text, period):
     value = normalize(text)
     if ADVICE.search(value):
         return None
-    if period and re.search(r'\bresum\w*|\bcomo (estuvo|ha estado|esta|estaba|paso|le fue|anduvo|se ha sentido)\b|'
+    if re.search(r'\bresum\w*\s+(?:del?\s+)?sueno\b', value):
+        return 'sleep'
+    if (re.search(r'\bresum\w*\s+(?:de\s+(?:los\s+)?)?signos?\b', value)
+            or re.fullmatch(r'resumen (?:de hoy|de la semana)', value.strip(' ¿?!.'))):
+        return 'vitals'
+    sleep = re.search(r'\b(dormi\w*|duerm\w*|durmi\w*|insomnio|siestas?|sueno)\b', value)
+    vital = re.search(r'\b(signos?|frecuencia cardiaca|pulso|latidos|saturacion|oxigeno|pasos)\b', value)
+    if period and not (sleep or vital) and re.search(
+                            r'\bresum\w*|\bcomo (estuvo|ha estado|esta|estaba|paso|le fue|anduvo|se ha sentido)\b|'
                             r'\bque tal (estuvo|paso|le fue)\b', value):
         return 'summary'
-    if re.search(r'\b(dormi\w*|duerm\w*|durmi\w*|insomnio|siestas?|sueno)\b', value):
+    if sleep:
         return 'sleep'
     if re.search(r'\b(saltad\w*|salto|saltaron|salta|saltando|omiti\w*|adherencia)\b', value) or (
             re.search(MEDICINE, value) and re.search(r'\b(olvid\w*|tomo|tomad\w*|tomaron)\b', value)):
@@ -124,10 +132,10 @@ def topic_of(text, period):
         return 'observations'
     if re.search(r'\balertas?\b', value):
         return 'alerts'
-    if re.search(r'\b(signos? vitales|signos|frecuencia cardiaca|pulso|latidos|saturacion|oxigeno|pasos)\b', value):
-        return 'vitals'
     if re.search(r'\b(documentos?|archivos?|adjuntos?|recetas?|examen(es)?|informes?)\b', value):
         return 'documents'
+    if vital:
+        return 'vitals'
     return None
 
 
