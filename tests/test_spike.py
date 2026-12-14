@@ -1,5 +1,6 @@
 """Pruebas HTTP con datos ficticios. Spike siempre se reemplaza por MockTransport."""
 
+import asyncio
 import hmac
 import json
 import logging
@@ -130,8 +131,7 @@ def test_spike_accepts_sparse_empty_timeseries_response():
     assert SpikeClient._normalize_series(response, "heartrate", "garmin", start, end) == []
 
 
-@pytest.mark.asyncio
-async def test_spike_timeseries_sends_whole_seconds_in_utc():
+def test_spike_timeseries_sends_whole_seconds_in_utc():
     def mock(request):
         assert request.url.path.endswith(TIMESERIES_PATH)
         assert request.url.params["from_timestamp"] == "2026-12-12T13:00:00Z"
@@ -139,20 +139,22 @@ async def test_spike_timeseries_sends_whole_seconds_in_utc():
         return httpx.Response(200, json={})
 
     start = datetime.fromisoformat("2026-12-12T10:00:00.123456-03:00")
-    async with CLIENT(transport=httpx.MockTransport(mock)) as http:
-        await SpikeClient(configuration(), http)._series(
-            "fixture", "heartrate", "garmin", start, start + timedelta(milliseconds=1),
-        )
+    async def fetch():
+        async with CLIENT(transport=httpx.MockTransport(mock)) as http:
+            await SpikeClient(configuration(), http)._series(
+                "fixture", "heartrate", "garmin", start, start + timedelta(milliseconds=1),
+            )
+
+    asyncio.run(fetch())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("failure", "warning"), [
     ("http", "auth/hmac 503 HTTPStatusError"),
     ("transport", "userinfo ConnectError"),
     ("userinfo", "userinfo 200 ValidationError"),
     ("series", "queries/timeseries 200 ValidationError"),
 ])
-async def test_spike_warning_logs_only_route_status_and_error_type(failure, warning, caplog):
+def test_spike_warning_logs_only_route_status_and_error_type(failure, warning, caplog):
     user_id = "opaque-test-spike-user"
     token = "mock.test.bearer"
     body = "sensitive-response-marker"
@@ -179,9 +181,12 @@ async def test_spike_warning_logs_only_route_status_and_error_type(failure, warn
 
     caplog.set_level(logging.INFO)
     start = datetime(2026, 12, 12, tzinfo=NOW)
-    async with CLIENT(transport=httpx.MockTransport(mock)) as http:
-        with pytest.raises(AppError, match="Spike"):
+    async def fetch():
+        async with CLIENT(transport=httpx.MockTransport(mock)) as http:
             await SpikeClient(configuration(), http).pull_samples(user_id, None, start, start + timedelta(hours=1))
+
+    with pytest.raises(AppError, match="Spike"):
+        asyncio.run(fetch())
 
     records = [record for record in caplog.records if record.name == "app.features.spike_client"]
     assert [(record.levelname, record.getMessage(), record.exc_info) for record in records] == [
