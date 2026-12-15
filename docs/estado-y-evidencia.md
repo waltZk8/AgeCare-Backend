@@ -6,6 +6,6 @@ La API incluye cuentas con sesión única, fichas, círculos, invitaciones, chat
 
 ## Implementado con verificación pendiente
 
-El envío de FCM, el correo transaccional, la integración Spike y el asistente requieren configuración del proveedor. Las pruebas locales usan servicios sustituidos para comprobar contratos, permisos y fallos. La entrega en el teléfono, la vinculación con un reloj físico y la recepción real de correo deben comprobarse en el entorno correspondiente. Spike se probó de punta a punta con un emulador y Health Connect Toolbox. El cifrado de archivos existe pero depende de definir `FILE_ENCRYPTION_KEY`.
+El envío de FCM, el correo transaccional, la integración Spike y el asistente requieren configuración del proveedor. Las pruebas locales usan servicios sustituidos para comprobar contratos, permisos y fallos. La entrega de FCM a teléfonos reales se probó y funcionó. La vinculación con un reloj físico y la recepción real de correo deben comprobarse en el entorno correspondiente. Spike se probó de punta a punta con un emulador y Health Connect Toolbox. El cifrado de archivos existe pero depende de definir `FILE_ENCRYPTION_KEY`.
 
 Los procedimientos de [desarrollo y pruebas](desarrollo-local.md) y [despliegue](despliegue-render.md) indican cómo preparar cada entorno.

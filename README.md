@@ -38,7 +38,7 @@ La API puede arrancar sin habilitar estos proveedores. Cada función depende de 
 | Brevo | Envío opcional de confirmaciones, invitaciones y recuperación. El envío de códigos para altas nuevas requiere un remitente y credenciales válidos. [Correo](docs/modulos/circulo-y-correo.md) |
 | NVIDIA | El asistente se habilita con su configuración de servidor y usa el modelo para las consultas que lo requieren. [Asistente](docs/modulos/asistente.md) |
 | Gemini | La ingesta opcional de noticias usa Gemini a partir de fuentes RSS. Su activación es independiente de la consulta de las noticias ya publicadas. [Noticias](docs/news_gemini.md) |
-| FCM | Envío Android opcional, condicionado a `FCM_SERVICE_ACCOUNT_JSON` y al registro del dispositivo. El proyecto Firebase es reemplazable: en el servidor se usa la cuenta de servicio de la empresa en `FCM_SERVICE_ACCOUNT_JSON`, y la app lleva su propio `google-services.json`. La entrega real a un teléfono queda pendiente de verificar. [Avisos](docs/modulos/avisos.md) |
+| FCM | Envío Android opcional, condicionado a `FCM_SERVICE_ACCOUNT_JSON` y al registro del dispositivo. El proyecto Firebase es reemplazable: en el servidor se usa la cuenta de servicio de la empresa en `FCM_SERVICE_ACCOUNT_JSON`, y la app lleva su propio `google-services.json`. La entrega a teléfonos reales se probó y funcionó. [Avisos](docs/modulos/avisos.md) |
 | Spike | Vinculación y lectura por consulta, condicionadas a la configuración del proveedor y al consentimiento. Probado de punta a punta con Health Connect Toolbox y un reloj emulado; queda pendiente validar un reloj físico. El webhook es opcional. [Spike](docs/spike.md) |
 
 ## Desarrollo y pruebas
@@ -94,6 +94,6 @@ La base se crea desde cero con `alembic upgrade head`; la última migración es 
 ## Límites conocidos
 
 - Conteo doble de pasos: la deduplicación de lecturas usa paciente, tipo, instante y fuente. Si Spike entrega una muestra primero redondeada a la hora y después con la hora exacta, se guardan dos filas y el total de pasos del día se infla. No afecta al pulso, al oxígeno ni al sueño. Queda sin corregir por decisión del cierre de la app.
-- Pendientes de comprobar en equipos y servicios reales: entrega de FCM, correo transaccional, reloj físico con Spike, la activación del cifrado (depende de `FILE_ENCRYPTION_KEY`) y el texto legal definitivo de términos y privacidad, que debe revisar la empresa.
+- Pendientes de comprobar en equipos y servicios reales: correo transaccional, reloj físico con Spike, la activación del cifrado (depende de `FILE_ENCRYPTION_KEY`) y el texto legal definitivo de términos y privacidad, que debe revisar la empresa.
 
 [Documentación del backend](docs/README.md) · [Repositorio de la app móvil](https://github.com/waltZk8/AgeCare-Frontend)
