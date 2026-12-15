@@ -1,6 +1,13 @@
 # Spike en el backend de AgeCare
 
-La integración arranca desactivada. El simulador tiene un flag propio. Este cambio incorpora el flujo HTTP del backend. La activación con una cuenta, un dispositivo y un entorno de staging requiere verificar el contrato del proveedor.
+La integración arranca desactivada y el simulador tiene su propio flag. El servidor lee los datos por consulta (`POST .../wearable/sync`); el webhook es opcional.
+
+## Estado verificado (14-12-2026)
+
+- Probado de punta a punta en un emulador con Health Connect Toolbox: Toolbox, Health Connect, Spike, servidor y app. El pulso se comprobó de punta a punta; oxígeno, pasos y sueño se probaron con valores de ejemplo.
+- Probado también desde un reloj Wear OS emulado con una app puente de prueba que no forma parte del producto.
+- Sin probar: un reloj físico y un volumen real de datos.
+- Limitación conocida: la deduplicación incluye la hora de la muestra. Si Spike la entrega primero redondeada a la hora y luego con la hora exacta, se guardan dos filas y los pasos del día se inflan.
 
 ## Configuración
 
